@@ -12,7 +12,7 @@ use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,7 +34,10 @@ pub const MAX_INPUT_GAIN_DB: f32 = 24.0;
 const LOCAL_AUDIO_QUEUE_CAPACITY: usize = 4_096;
 const ASR_AUDIO_QUEUE_CAPACITY: usize = 8_192;
 const MAX_CONNECT_BACKLOG_BYTES: usize = 2 * 1024 * 1024;
+const MIC_START_TIMEOUT: Duration = Duration::from_secs(5);
+const MIC_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ASR_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const ASR_FINISH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_DICTATION_DURATION: Duration = Duration::from_secs(30 * 60);
 const MAX_DICTATION_DURATION_LABEL: &str = "30 分钟";
 /// 连续这么久没有新的语音，胶囊开始提醒「即将自动结束」。
@@ -255,19 +258,20 @@ impl Default for UiState {
 
 struct ActiveSession {
     id: u64,
-    stop_tx: Option<mpsc::Sender<SessionControl>>,
-    /// Stop the dedicated audio owner thread (Send).
-    audio_stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    stop_tx: mpsc::Sender<SessionControl>,
+    capture: Option<AudioCapture>,
     /// Owns only the mute state applied by this dictation session.
     output_mute: Option<OutputMuteGuard>,
     started_at: Option<Instant>,
-    stopping: bool,
-    /// 开始收尾的时刻。收尾链路上任何一步卡住（ASR 不返回、主线程被
-    /// 子进程挂住）都会让 active 永远不释放，此后快捷键就变成“按了没反应”。
-    stopping_since: Option<Instant>,
-    /// 取消标记属于这一轮本身。用全局标记的话，上一轮点了取消、下一轮
-    /// 已经开始时，上一轮的收尾会被误读成“也取消”。
-    cancel: Arc<AtomicBool>,
+}
+
+/// 交出麦克风之前把本轮数据一起交给录音任务。此后全局 UI 可能已属于下一轮。
+struct StoppedTake {
+    live_transcript: String,
+    pinned: bool,
+    is_cancel: bool,
+    duration_ms: u64,
+    auto_stop: Option<AutoStop>,
 }
 
 struct RecordingSession {
@@ -276,16 +280,13 @@ struct RecordingSession {
     recorder: AudioRecorder,
     audio_rx: mpsc::Receiver<Vec<u8>>,
     control_rx: mpsc::Receiver<SessionControl>,
-    audio_stop_tx: std::sync::mpsc::Sender<()>,
     settings: AppSettings,
     actual_input_device_id: String,
-    /// 这一轮自己的取消标记。不能读全局状态：用户可能在上一轮已经点过
-    /// 取消、而这一轮正在录音，全局标记会把两轮混在一起。
-    cancel: Arc<AtomicBool>,
+    _busy: TakeGuard,
 }
 
 enum SessionControl {
-    Stop,
+    Stop(StoppedTake),
     RecordingFailed(String),
 }
 
@@ -296,10 +297,6 @@ enum AsrCommand {
 
 type ConnectFuture = Pin<Box<dyn Future<Output = Result<RealtimeSession, String>> + Send>>;
 
-struct MonitorSession {
-    stop_tx: Option<std::sync::mpsc::Sender<()>>,
-}
-
 #[derive(Default)]
 struct MicFallbackState {
     /// Set for one continuous offline episode. Repeated dictations while the
@@ -308,12 +305,20 @@ struct MicFallbackState {
     lost_active_device_id: Option<String>,
 }
 
-/// 收尾链路的硬上限。超过这个时间还没结束，就认为会话已经卡死。
-const STUCK_STOP_TIMEOUT: Duration = Duration::from_secs(45);
+/// 从开始录音到历史写入、投递完成都不能插入自动补转写。任务提前退出也要归还计数。
+struct TakeGuard(Arc<AtomicUsize>);
 
-/// 纯判定，便于测试：收尾耗时超过上限即视为卡死。
-fn stop_is_stuck(stopping_for: Duration) -> bool {
-    stopping_for >= STUCK_STOP_TIMEOUT
+impl TakeGuard {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count.clone())
+    }
+}
+
+impl Drop for TakeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub struct AppState {
@@ -323,7 +328,7 @@ pub struct AppState {
     settings: Mutex<AppSettings>,
     ui: Mutex<UiState>,
     active: Mutex<Option<ActiveSession>>,
-    monitor: Mutex<Option<MonitorSession>>,
+    monitor: Mutex<Option<AudioCapture>>,
     mic_fallback_state: Mutex<MicFallbackState>,
     /// Prevents overlapping background sweeps of failed transcripts.
     retry_in_flight: AtomicBool,
@@ -336,15 +341,11 @@ pub struct AppState {
     /// 最近一次已经完成投递的轮次。用它保证文字按轮次顺序落地：
     /// 更近的一轮先粘贴成功时，更早的一轮不再插队。
     last_delivered_session: AtomicU64,
-    /// 正在后台收尾的轮数。录音一停 `active` 就释放了，但收尾还要跑一会儿。
-    background_finalize: std::sync::atomic::AtomicUsize,
+    takes_in_flight: Arc<AtomicUsize>,
     /// Serializes TOS glossary sync so a focus refresh cannot race a save-triggered sync.
     glossary_sync_gate: tokio::sync::Mutex<()>,
-    /// Bumped whenever a dictation session starts, so a scheduled
-    /// "hide the error capsule" task never hides a newer session's capsule.
+    /// 新听写和取消后台整理都会使上一轮的界面与自动粘贴失效。
     session_epoch: AtomicU64,
-    /// Per-session stateless pin toggle: reset to false on every dictation start.
-    session_pinned: AtomicBool,
 }
 
 impl AppState {
@@ -437,10 +438,9 @@ impl AppState {
             retry_gate: tokio::sync::Mutex::new(()),
             finish_gate: tokio::sync::Mutex::new(()),
             last_delivered_session: AtomicU64::new(0),
-            background_finalize: std::sync::atomic::AtomicUsize::new(0),
+            takes_in_flight: Arc::new(AtomicUsize::new(0)),
             glossary_sync_gate: tokio::sync::Mutex::new(()),
             session_epoch: AtomicU64::new(0),
-            session_pinned: AtomicBool::new(false),
         })
     }
 
@@ -450,32 +450,28 @@ impl AppState {
     /// 只看 `active` 不够：录音一停 `active` 就释放了，但后台收尾还在跑，
     /// 这时插进去会把两路识别和两次 history.json 读改写叠在一起。
     fn busy_with_a_take(&self) -> bool {
-        self.active.lock().is_some() || self.background_finalize.load(Ordering::Acquire) > 0
+        self.active.lock().is_some() || self.takes_in_flight.load(Ordering::Acquire) > 0
     }
 
-    /// 是否有一轮听写正占着胶囊（录音中，或刚停表还没交出 `active`）。
+    /// 麦克风正在启动或录音。停止后即可开始下一轮。
     pub fn dictation_running(&self) -> bool {
         self.active.lock().is_some()
     }
 
     pub fn snapshot(&self) -> UiState {
-        let mut ui = self.ui.lock().clone();
-        ui.session_pinned = self.session_pinned.load(Ordering::Relaxed);
-        ui
+        self.ui.lock().clone()
     }
 
     pub fn toggle_session_pin(&self) -> bool {
         let mut ui = self.ui.lock();
         let next = !ui.session_pinned;
         ui.session_pinned = next;
-        self.session_pinned.store(next, Ordering::Relaxed);
         next
     }
 
     pub fn set_session_pin(&self, pinned: bool) {
         let mut ui = self.ui.lock();
         ui.session_pinned = pinned;
-        self.session_pinned.store(pinned, Ordering::Relaxed);
     }
 
     pub fn apply_delivery_result(&self, delivery: &DeliveryResult) -> UiState {
@@ -631,7 +627,6 @@ impl AppState {
         };
 
         let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(32);
-        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
         let app_for_notice = app.clone();
@@ -642,30 +637,18 @@ impl AppState {
             }
         };
 
-        thread::Builder::new()
-            .name("jackvoice-mic-test".into())
-            .spawn(move || {
-                let capture = match AudioCapture::start_with_device(
-                    selected_device,
-                    mic_test_gain_db,
-                    move |pcm| {
-                        let _ = audio_tx.try_send(pcm);
-                    },
-                    on_notice,
-                ) {
-                    Ok(capture) => {
-                        let _ = ready_tx.send(Ok(()));
-                        capture
-                    }
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err.to_string()));
-                        return;
-                    }
-                };
-                let _ = stop_rx.recv();
-                capture.stop();
-            })
-            .map_err(|e| format!("无法启动麦克风测试：{e}"))?;
+        let capture = AudioCapture::start_with_device(
+            selected_device,
+            mic_test_gain_db,
+            move |pcm| {
+                let _ = audio_tx.try_send(pcm);
+            },
+            on_notice,
+            move |result| {
+                let _ = ready_tx.send(result);
+            },
+        )
+        .map_err(|error| error.to_string())?;
 
         match ready_rx.recv() {
             Ok(Ok(())) => {}
@@ -679,7 +662,7 @@ impl AppState {
         // false-positive permission result.
         let microphone_authorization = crate::onboarding::microphone_authorization();
         if !microphone_authorization.is_authorized() {
-            let _ = stop_tx.send(());
+            drop(capture);
             let message = crate::onboarding::microphone_permission_error(microphone_authorization);
             let ui = self.require_onboarding(&message)?;
             let _ = app.emit("jackvoice://state", ui);
@@ -691,9 +674,7 @@ impl AppState {
 
         {
             let mut monitor = self.monitor.lock();
-            *monitor = Some(MonitorSession {
-                stop_tx: Some(stop_tx),
-            });
+            *monitor = Some(capture);
         }
 
         {
@@ -773,11 +754,7 @@ impl AppState {
     }
 
     fn stop_mic_test_internal(&self) {
-        if let Some(session) = self.monitor.lock().take() {
-            if let Some(tx) = session.stop_tx {
-                let _ = tx.send(());
-            }
-        }
+        self.monitor.lock().take();
     }
 
     /// 保存当前唯一识别服务（豆包流式录音识别）的连接配置。
@@ -1281,44 +1258,8 @@ impl AppState {
     }
 
     pub async fn cancel(&self, app: AppHandle) -> Result<UiState, String> {
-        // Silent cancel: stop capture, keep the local recording, skip ASR
-        // finalization / paste. Hide the capsule without launching another
-        // app or presenting the settings window.
-        let (had_active, cancel_flag) = {
-            let active = self.active.lock();
-            (
-                active.is_some(),
-                active.as_ref().map(|session| session.cancel.clone()),
-            )
-        };
-        self.session_pinned.store(false, Ordering::Relaxed);
-        self.ui.lock().session_pinned = false;
-        if let Some(flag) = cancel_flag {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if had_active {
-            // stop without relying on UI focus changes
-            let _ = self.stop(app.clone()).await?;
-        }
-
-        {
-            let mut ui = self.ui.lock();
-            ui.phase = "idle".into();
-            ui.recognition_phase = "idle".into();
-            ui.status = if had_active {
-                "已取消本次听写。".into()
-            } else {
-                ui.status.clone()
-            };
-            ui.audio_level = 0.0;
-            ui.needs_copy_prompt = false;
-            // Emit only for open windows; never force main window forward.
-            let _ = app.emit("jackvoice://state", ui.clone());
-            let _ = app.emit("jackvoice://level", 0.0_f32);
-        }
-
-        crate::overlay::hide_overlay(&app);
-        crate::overlay::ensure_main_stays_in_background(&app);
+        let id = self.session_epoch.load(Ordering::SeqCst);
+        self.stop_capture(&app, id, true, None);
         Ok(self.snapshot())
     }
 
@@ -1558,65 +1499,11 @@ impl AppState {
         let _ = app.emit("jackvoice://history", true);
     }
 
-    /// 收尾阶段卡死时强制复位。
-    ///
-    /// `run_recording_session` 会等 ASR 收尾、投递结果、写历史；其中任何一步
-    /// 被网络或子进程挂住，`active` 就永远不会释放。此后每次按快捷键都只是
-    /// 对同一个死会话再喊一次 stop —— 表现就是“Option+Space 没反应了”。
-    /// 这里给收尾一个硬上限，超时就丢弃旧会话，让下一次按键能重新开始。
-    fn recover_stuck_session(&self, app: &AppHandle) -> bool {
-        let stale: Option<Option<OutputMuteGuard>> = {
-            let mut active = self.active.lock();
-            match active.as_mut() {
-                Some(session) if session.stopping => {
-                    let since = session.stopping_since.get_or_insert_with(Instant::now);
-                    if stop_is_stuck(since.elapsed()) {
-                        Some(
-                            active
-                                .take()
-                                .and_then(|mut session| session.output_mute.take()),
-                        )
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        };
-
-        // None 表示没有卡死；Some(guard) 表示已经复位，guard 可能为空。
-        let Some(guard) = stale else {
-            return false;
-        };
-
-        eprintln!(
-            "[session] 收尾超过 {} 秒仍未完成，强制复位听写状态",
-            STUCK_STOP_TIMEOUT.as_secs()
-        );
-        restore_output_mute(guard);
-        {
-            let mut ui = self.ui.lock();
-            ui.phase = "idle".into();
-            ui.recognition_phase = "idle".into();
-            ui.audio_level = 0.0;
-            ui.needs_copy_prompt = false;
-            ui.status = "上一次听写收尾超时，已复位；可以重新开始。".into();
-            let _ = app.emit("jackvoice://level", 0.0_f32);
-            let _ = app.emit("jackvoice://state", ui.clone());
-        }
-        crate::overlay::hide_overlay(app);
-        true
-    }
-
     pub async fn toggle(&self, app: AppHandle) -> Result<UiState, String> {
-        if self.recover_stuck_session(&app) {
-            // 上一次听写的收尾卡死了。这一下按键只用来把状态清干净，
-            // 用户再按一次就能正常开始新听写。
-            return Ok(self.snapshot());
-        }
-        let is_active = self.active.lock().is_some();
-        if is_active {
-            self.stop(app).await
+        let active_id = self.active.lock().as_ref().map(|session| session.id);
+        if let Some(id) = active_id {
+            self.stop_capture(&app, id, false, None);
+            Ok(self.snapshot())
         } else {
             if !self.snapshot().onboarding_completed {
                 if let Err(error) = crate::main_window::show_main_window(&app) {
@@ -1639,36 +1526,25 @@ impl AppState {
     }
 
     async fn start(&self, app: AppHandle) -> Result<UiState, String> {
-        // Reset per-session pin state so every new dictation session is completely stateless
-        self.session_pinned.store(false, Ordering::Relaxed);
-        self.ui.lock().session_pinned = false;
-        // Claim the session before any disk, microphone or UI work. A second
-        // shortcut press from this point onward can only stop this exact session.
-        let session_id = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let (stop_tx, stop_rx) = mpsc::channel::<SessionControl>(4);
-        let (audio_stop_tx, audio_stop_rx) = std::sync::mpsc::channel::<()>();
-        {
+        self.stop_mic_test_internal();
+        let settings = self.settings.lock().clone();
+        let (stop_tx, mut stop_rx) = mpsc::channel::<SessionControl>(4);
+        let session_id = {
             let mut active = self.active.lock();
             if active.is_some() {
                 return Ok(self.snapshot());
             }
+            // 只有成功占用麦克风的请求才能更新轮次，重复按键不能让当前会话失效。
+            let mut ui = self.ui.lock();
+            let id = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
             *active = Some(ActiveSession {
-                id: session_id,
-                stop_tx: Some(stop_tx.clone()),
-                audio_stop_tx: Some(audio_stop_tx.clone()),
+                id,
+                stop_tx: stop_tx.clone(),
+                capture: None,
                 output_mute: None,
                 started_at: None,
-                stopping: false,
-                stopping_since: None,
-                cancel: Arc::new(AtomicBool::new(false)),
             });
-        }
-
-        self.stop_mic_test_internal();
-        let settings = self.settings.lock().clone();
-
-        {
-            let mut ui = self.ui.lock();
+            ui.session_pinned = false;
             ui.phase = "starting".into();
             ui.input_activity = InputActivity::default();
             ui.input_signal = InputSignal::Quiet;
@@ -1677,7 +1553,7 @@ impl AppState {
             } else {
                 "connecting".into()
             };
-            ui.status = "正在启动本地录音…".into();
+            ui.status = "正在启动麦克风…".into();
             ui.transcript.clear();
             ui.last_delivery_message.clear();
             ui.audio_level = 0.0;
@@ -1686,36 +1562,21 @@ impl AppState {
             ui.silence_stop_at_ms = 0;
             ui.auto_stop_reason.clear();
             let _ = app.emit("jackvoice://state", ui.clone());
-        }
+            id
+        };
 
         // The recorder exists before CoreAudio starts. Once the first PCM frame
         // arrives there is already a durable local destination for it.
         let record_id = uuid::Uuid::new_v4().to_string();
         let recorder = match AudioRecorder::create(&self.shared_data_dir, &record_id) {
             Ok(recorder) => recorder,
-            Err(error) => {
-                if self
-                    .active
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|active| active.id == session_id)
-                {
-                    self.active.lock().take();
-                }
-                let mut ui = self.ui.lock();
-                ui.phase = "error".into();
-                ui.recognition_phase = "idle".into();
-                ui.status = error.clone();
-                let _ = app.emit("jackvoice://state", ui.clone());
-                drop(ui);
-                crate::overlay::show_overlay(&app);
-                schedule_error_overlay_hide(&app, session_id);
-                return Err(error);
-            }
+            Err(error) => return self.fail_start(&app, session_id, error),
         };
 
         let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(LOCAL_AUDIO_QUEUE_CAPACITY);
         let (audio_ready_tx, audio_ready_rx) = oneshot::channel::<Result<(), String>>();
+        let (first_frame_tx, first_frame_rx) = oneshot::channel();
+        let mut first_frame_tx = Some(first_frame_tx);
         let selected_device = input_device_preference(&settings);
         let dictation_gain_db = settings.input_gain_db;
 
@@ -1723,12 +1584,11 @@ impl AppState {
         let app_for_notice = app.clone();
         let on_notice = move |notice: audio::AudioNotice| {
             if let Some(state) = app_for_notice.try_state::<AppState>() {
-                let is_current = state
-                    .active
-                    .lock()
+                let active = state.active.lock();
+                if active
                     .as_ref()
-                    .is_some_and(|active| active.id == session_id && !active.stopping);
-                if !is_current {
+                    .is_none_or(|session| session.id != session_id)
+                {
                     return;
                 }
                 let ui = state.apply_audio_notice(&notice, true);
@@ -1736,138 +1596,126 @@ impl AppState {
             }
         };
 
-        let overflow_reported = Arc::new(AtomicBool::new(false));
-        let overflow_for_pcm = overflow_reported.clone();
-        let control_for_pcm = stop_tx.clone();
-
-        // Own AudioCapture fully on a dedicated thread so AppState remains Send+Sync.
-        let spawn_result = thread::Builder::new()
-            .name("jackvoice-audio-owner".into())
-            .spawn(move || {
-                let capture = match AudioCapture::start_with_device(
-                    selected_device,
-                    dictation_gain_db,
-                    move |pcm| {
-                        if let Err(error) = audio_tx.try_send(pcm) {
-                            if matches!(error, mpsc::error::TrySendError::Full(_))
-                                && !overflow_for_pcm.swap(true, Ordering::AcqRel)
-                            {
-                                let _ = control_for_pcm.try_send(SessionControl::RecordingFailed(
-                                    "本地录音缓冲区已满，录音可能不完整，已停止本次听写。".into(),
-                                ));
-                            }
-                        }
-                    },
-                    on_notice,
-                ) {
-                    Ok(capture) => {
-                        let _ = audio_ready_tx.send(Ok(()));
-                        capture
+        let mut overflow_reported = false;
+        let capture = AudioCapture::start_with_device(
+            selected_device,
+            dictation_gain_db,
+            move |pcm| match audio_tx.try_send(pcm) {
+                Ok(()) => {
+                    if let Some(tx) = first_frame_tx.take() {
+                        let _ = tx.send(());
                     }
-                    Err(err) => {
-                        let _ = audio_ready_tx.send(Err(err.to_string()));
-                        return;
-                    }
-                };
-
-                let _ = audio_stop_rx.recv();
-                capture.stop();
-            });
-
-        let ready = match spawn_result {
-            Ok(_) => audio_ready_rx
-                .await
-                .unwrap_or_else(|_| Err("录音线程启动失败。".into())),
-            Err(error) => Err(format!("无法启动录音线程：{error}")),
+                }
+                Err(mpsc::error::TrySendError::Full(_)) if !overflow_reported => {
+                    overflow_reported = true;
+                    let _ = stop_tx.try_send(SessionControl::RecordingFailed(
+                        "本地录音缓冲区已满，录音可能不完整，已停止本次听写。".into(),
+                    ));
+                }
+                Err(_) => {}
+            },
+            on_notice,
+            move |result| {
+                let _ = audio_ready_tx.send(result);
+            },
+        );
+        let capture = match capture {
+            Ok(capture) => capture,
+            Err(error) => return self.fail_start(&app, session_id, error.to_string()),
         };
-        if let Err(error) = ready {
-            if self
-                .active
-                .lock()
-                .as_ref()
-                .is_some_and(|active| active.id == session_id)
-            {
-                self.active.lock().take();
-            }
-            let mut ui = self.ui.lock();
-            ui.phase = "error".into();
-            ui.recognition_phase = "idle".into();
-            ui.status = error.clone();
-            ui.audio_level = 0.0;
-            let _ = app.emit("jackvoice://state", ui.clone());
-            drop(ui);
-            crate::overlay::show_overlay(&app);
-            schedule_error_overlay_hide(&app, session_id);
-            return Err(error);
+        {
+            let mut active = self.active.lock();
+            let Some(session) = active.as_mut().filter(|session| session.id == session_id) else {
+                return Ok(self.snapshot());
+            };
+            session.capture = Some(capture);
         }
 
-        let stopping = {
-            let mut active = self.active.lock();
-            match active.as_mut().filter(|active| active.id == session_id) {
-                Some(active) => {
-                    active.started_at = Some(Instant::now());
-                    active.stopping
+        // 常规启动很快，只有慢启动时才提前显示胶囊，给用户可见的取消入口。
+        let (ready, shown) = {
+            let wait = wait_for_microphone(
+                audio_ready_rx,
+                first_frame_rx,
+                &mut stop_rx,
+                MIC_START_TIMEOUT,
+            );
+            tokio::pin!(wait);
+            let mut shown = false;
+            let ready = tokio::select! {
+                result = &mut wait => result,
+                _ = tokio::time::sleep(Duration::from_millis(350)) => {
+                    if self.is_active(session_id) {
+                        crate::overlay::show_overlay(&app);
+                        shown = true;
+                    }
+                    wait.await
                 }
-                None => true,
-            }
+            };
+            (ready, shown)
         };
+        match ready {
+            Ok(false) => return Ok(self.snapshot()),
+            Err(error) => return self.fail_start(&app, session_id, error),
+            Ok(true) => {}
+        }
 
-        if !stopping {
+        let (actual_input_device_id, busy) = {
+            let mut active = self.active.lock();
+            let Some(session) = active.as_mut().filter(|session| session.id == session_id) else {
+                // 设备启动成功和停止可能同时到达。已结束的轮次不得复活。
+                return Ok(self.snapshot());
+            };
+            session.started_at = Some(Instant::now());
             let mut ui = self.ui.lock();
             ui.phase = "recording".into();
-            ui.recognition_phase = if settings.volc_api_key.trim().is_empty() {
-                "unavailable".into()
-            } else {
-                "connecting".into()
-            };
+            ui.recording_started_at_ms = unix_now_ms();
             ui.status = if ui.recognition_phase == "connecting" {
                 format!("正在录音 · 正在连接{ASR_ENGINE_NAME}…")
             } else {
                 "正在本地录音 · 尚未配置实时识别".into()
             };
             let _ = app.emit("jackvoice://state", ui.clone());
-        }
+            (
+                ui.active_input_device_id.clone(),
+                TakeGuard::new(&self.takes_in_flight),
+            )
+        };
 
-        let actual_input_device_id = self.ui.lock().active_input_device_id.clone();
-        let session_cancel = self
-            .active
-            .lock()
-            .as_ref()
-            .filter(|active| active.id == session_id)
-            .map(|active| active.cancel.clone())
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-
-        let app_for_task = app.clone();
         tokio::spawn(run_recording_session(
-            app_for_task,
+            app.clone(),
             RecordingSession {
                 session_id,
                 record_id,
                 recorder,
                 audio_rx,
                 control_rx: stop_rx,
-                audio_stop_tx: audio_stop_tx.clone(),
                 settings: settings.clone(),
                 actual_input_device_id,
-                cancel: session_cancel,
+                _busy: busy,
             },
         ));
 
-        let output_mute = if settings.mute_system_audio_during_dictation && !stopping {
-            match OutputMuteGuard::engage(&self.shared_data_dir) {
-                Ok(guard) => Some(guard),
-                Err(error) => {
-                    eprintln!("[output-mute] 本次听写未能静音系统音频：{error}");
-                    let mut ui = self.ui.lock();
-                    ui.mic_notice = format!("系统音频未静音：{error}");
-                    ui.mic_notice_seq = ui.mic_notice_seq.wrapping_add(1);
-                    let _ = app.emit("jackvoice://state", ui.clone());
-                    None
+        let output_mute =
+            if settings.mute_system_audio_during_dictation && self.is_active(session_id) {
+                match OutputMuteGuard::engage(&self.shared_data_dir) {
+                    Ok(guard) => Some(guard),
+                    Err(error) => {
+                        eprintln!("[output-mute] 本次听写未能静音系统音频：{error}");
+                        let mut ui = self.ui.lock();
+                        if self.session_epoch.load(Ordering::SeqCst) != session_id
+                            || ui.phase != "recording"
+                        {
+                            return Ok(ui.clone());
+                        }
+                        ui.mic_notice = format!("系统音频未静音：{error}");
+                        ui.mic_notice_seq = ui.mic_notice_seq.wrapping_add(1);
+                        let _ = app.emit("jackvoice://state", ui.clone());
+                        None
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         if let Some(guard) = output_mute {
             let mut active = self.active.lock();
@@ -1879,7 +1727,7 @@ impl AppState {
             }
         }
 
-        if !stopping {
+        if !shown && self.is_active(session_id) {
             // Any relatively slow positioning/frontmost-app work happens only
             // after the microphone and recorder are already live.
             crate::overlay::show_overlay(&app);
@@ -1888,52 +1736,136 @@ impl AppState {
         Ok(self.snapshot())
     }
 
-    async fn stop(&self, app: AppHandle) -> Result<UiState, String> {
-        let (stop_tx, audio_stop_tx, output_mute, had_session) = {
-            let mut active = self.active.lock();
-            match active.as_mut() {
-                Some(session) => {
-                    session.stopping = true;
-                    session.stopping_since.get_or_insert_with(Instant::now);
-                    (
-                        session.stop_tx.take(),
-                        session.audio_stop_tx.take(),
-                        session.output_mute.take(),
-                        true,
-                    )
-                }
-                None => (None, None, None, false),
-            }
-        };
+    fn is_active(&self, id: u64) -> bool {
+        self.active
+            .lock()
+            .as_ref()
+            .is_some_and(|session| session.id == id)
+    }
 
-        if let Some(tx) = audio_stop_tx {
-            let _ = tx.send(());
-        }
-        restore_output_mute(output_mute);
-
-        // 没有活动会话时不要把界面钉死在 finalizing：那会让胶囊一直显示
-        // “收尾中”，同时 is_live_dictation() 永远为真，程序坞点击被吞掉。
-        // 上一轮还在后台整理文字时也会走到这里——那种情况界面归收尾自己管。
-        if !had_session {
-            let ui = self.snapshot();
-            return Ok(ui);
-        }
-
+    fn fail_start(&self, app: &AppHandle, id: u64, error: String) -> Result<UiState, String> {
         {
+            let mut active = self.active.lock();
+            if active.as_ref().is_none_or(|session| session.id != id) {
+                return Ok(self.snapshot());
+            }
+            active.take();
             let mut ui = self.ui.lock();
-            ui.phase = "finalizing".into();
-            ui.recognition_phase = "finalizing".into();
-            ui.status = "正在结束听写并收尾…".into();
+            ui.session_pinned = false;
+            ui.phase = "error".into();
+            ui.recognition_phase = "idle".into();
+            ui.status = error.clone();
             ui.audio_level = 0.0;
-            let _ = app.emit("jackvoice://level", 0.0_f32);
             let _ = app.emit("jackvoice://state", ui.clone());
         }
-
-        if let Some(tx) = stop_tx {
-            let _ = tx.send(SessionControl::Stop).await;
+        if still_the_latest_session(app, id) {
+            crate::overlay::show_overlay(app);
+            schedule_error_overlay_hide(app, id);
         }
+        Err(error)
+    }
 
-        Ok(self.snapshot())
+    /// 在同一次加锁内冻结本轮数据、通知录音任务、释放快捷键。
+    /// 不等待设备线程退出、文件落盘或识别服务返回。
+    fn stop_capture(&self, app: &AppHandle, id: u64, cancel: bool, auto: Option<AutoStop>) {
+        let (released, epoch) = {
+            let mut active = self.active.lock();
+            if self.session_epoch.load(Ordering::SeqCst) != id {
+                return;
+            }
+            let mut ui = self.ui.lock();
+            let epoch = if active.is_none() && cancel {
+                // 整理期间取消：历史继续保存，但本轮不能再粘贴或弹出结果。
+                self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1
+            } else {
+                id
+            };
+            let Some(released) = release_capture(&mut active, &mut ui, id, cancel, auto) else {
+                return;
+            };
+            let _ = app.emit("jackvoice://level", 0.0_f32);
+            let _ = app.emit("jackvoice://state", ui.clone());
+            (released, epoch)
+        };
+        restore_output_mute(released.mute);
+        if released.hide && still_the_latest_session(app, epoch) {
+            crate::overlay::hide_overlay(app);
+        }
+    }
+}
+
+struct ReleasedCapture {
+    mute: Option<OutputMuteGuard>,
+    hide: bool,
+}
+
+/// 调用时同时持有 active 和 ui。重复停止或旧录音任务迟到时不改动当前轮次。
+fn release_capture(
+    active: &mut Option<ActiveSession>,
+    ui: &mut UiState,
+    id: u64,
+    cancel: bool,
+    auto: Option<AutoStop>,
+) -> Option<ReleasedCapture> {
+    if active.as_ref().is_some_and(|session| session.id != id) || (active.is_none() && !cancel) {
+        return None;
+    }
+    let mut session = active.take();
+    let started_at = session.as_ref().and_then(|s| s.started_at);
+    let hide = cancel || started_at.is_none();
+    if let Some(session) = session.as_mut() {
+        let stopped = StoppedTake {
+            live_transcript: ui.transcript.clone(),
+            pinned: ui.session_pinned && !cancel,
+            is_cancel: cancel,
+            duration_ms: started_at
+                .map(|start| start.elapsed().as_millis() as u64)
+                .unwrap_or(0),
+            auto_stop: auto,
+        };
+        // 控制队列只有一次溢出通知和一次停止，先入队再关设备，避免误报意外断流。
+        let _ = session.stop_tx.try_send(SessionControl::Stop(stopped));
+        drop(session.capture.take());
+    }
+    ui.session_pinned = false;
+    ui.phase = if hide { "idle" } else { "finalizing" }.into();
+    ui.recognition_phase = ui.phase.clone();
+    ui.status = if hide {
+        "已取消本次听写。".into()
+    } else {
+        auto.map(AutoStop::finalizing_status)
+            .unwrap_or_else(|| "正在整理文字…".into())
+    };
+    ui.recording_started_at_ms = 0;
+    ui.silence_stop_at_ms = 0;
+    ui.audio_level = 0.0;
+    ui.needs_copy_prompt = false;
+    Some(ReleasedCapture {
+        mute: session.and_then(|s| s.output_mute),
+        hide,
+    })
+}
+
+/// 启动期间也消费停止信号。即使系统音频调用一直不返回，用户也可以立即重试。
+async fn wait_for_microphone(
+    ready: oneshot::Receiver<Result<(), String>>,
+    first_frame: oneshot::Receiver<()>,
+    controls: &mut mpsc::Receiver<SessionControl>,
+    timeout: Duration,
+) -> Result<bool, String> {
+    tokio::select! {
+        biased;
+        control = controls.recv() => match control {
+            Some(SessionControl::RecordingFailed(error)) => Err(error),
+            Some(SessionControl::Stop(_)) | None => Ok(false),
+        },
+        result = async {
+            ready.await.map_err(|_| "录音线程启动失败。".to_string())??;
+            // 系统可能报告启动成功却没有任何数据。静音帧也是有效的输入。
+            first_frame.await.map_err(|_| "麦克风没有返回音频。".to_string())?;
+            Ok(true)
+        } => result,
+        _ = tokio::time::sleep(timeout) => Err("麦克风启动超时，请重试或切换麦克风。".into()),
     }
 }
 
@@ -1975,11 +1907,10 @@ fn persist_local_pcm(
     recorder.write_pcm(pcm)?;
     let level = audio::pcm16_level(pcm);
     if let Some(state) = app.try_state::<AppState>() {
-        let is_current = state
-            .active
-            .lock()
+        let active = state.active.lock();
+        let is_current = active
             .as_ref()
-            .is_some_and(|active| active.id == session_id);
+            .is_some_and(|session| session.id == session_id);
         if is_current {
             let mut ui = state.ui.lock();
             ui.audio_level = level;
@@ -1995,50 +1926,15 @@ fn persist_local_pcm(
     Ok(level)
 }
 
-/// 到点自动结束录音：停麦克风、恢复系统音量、胶囊切到「整理中」。
-///
-/// 只做「让录音停下来」这一半；收尾（整理文字、写历史）照常由录音循环之后
-/// 的流程接手，和用户手动结束走同一条路。
-fn begin_auto_stop(
-    app: &AppHandle,
-    session_id: u64,
-    audio_stop_tx: &std::sync::mpsc::Sender<()>,
-    reason: AutoStop,
-) {
-    let output_mute = app.try_state::<AppState>().and_then(|state| {
-        let mut active = state.active.lock();
-        active
-            .as_mut()
-            .filter(|active| active.id == session_id)
-            .and_then(|active| {
-                active.stopping = true;
-                active.output_mute.take()
-            })
-    });
-    let _ = audio_stop_tx.send(());
-    restore_output_mute(output_mute);
-    if let Some(state) = app.try_state::<AppState>() {
-        let mut ui = state.ui.lock();
-        ui.phase = "finalizing".into();
-        ui.recognition_phase = "finalizing".into();
-        ui.audio_level = 0.0;
-        ui.silence_stop_at_ms = 0;
-        ui.status = reason.finalizing_status();
-        let _ = app.emit("jackvoice://level", 0.0_f32);
-        let _ = app.emit("jackvoice://state", ui.clone());
-    }
-}
-
 /// 进入或退出「长时间无语音」提醒。只在这一轮仍是用户眼前那一轮时改界面。
 fn set_silence_warning(app: &AppHandle, session_id: u64, stop_at_ms: u64) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let is_current = state
-        .active
-        .lock()
+    let active = state.active.lock();
+    let is_current = active
         .as_ref()
-        .is_some_and(|active| active.id == session_id && !active.stopping);
+        .is_some_and(|session| session.id == session_id);
     if !is_current {
         return;
     }
@@ -2051,11 +1947,10 @@ fn set_silence_warning(app: &AppHandle, session_id: u64, stop_at_ms: u64) {
 
 fn mark_recognition_unavailable(app: &AppHandle, session_id: u64, message: &str) {
     if let Some(state) = app.try_state::<AppState>() {
-        let is_current = state
-            .active
-            .lock()
+        let active = state.active.lock();
+        let is_current = active
             .as_ref()
-            .is_some_and(|active| active.id == session_id && !active.stopping);
+            .is_some_and(|session| session.id == session_id);
         if !is_current {
             return;
         }
@@ -2076,10 +1971,9 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         mut recorder,
         mut audio_rx,
         mut control_rx,
-        audio_stop_tx,
         settings,
         actual_input_device_id,
-        cancel,
+        _busy,
     } = session;
     let punctuation = settings.semantic_punctuation_enabled;
     let smoothing = settings.semantic_smoothing_enabled;
@@ -2107,15 +2001,6 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
     // 判断静音会被骗；识别没连上时才退回看音量。
     let recording_started = Instant::now();
     let last_speech_ms = Arc::new(AtomicU64::new(0));
-    if let Some(state) = app.try_state::<AppState>() {
-        if state.session_epoch.load(Ordering::SeqCst) == session_id {
-            let mut ui = state.ui.lock();
-            ui.recording_started_at_ms = unix_now_ms();
-            ui.silence_stop_at_ms = 0;
-            let _ = app.emit("jackvoice://state", ui.clone());
-        }
-    }
-
     let mut recognition_error = if settings.volc_api_key.trim().is_empty() {
         Some("尚未配置豆包语音 API Key".to_string())
     } else {
@@ -2142,11 +2027,11 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
                     connect_hotwords,
                     move |update: TranscriptUpdate| {
                         if let Some(state) = app_for_updates.try_state::<AppState>() {
-                            let is_current =
-                                state.active.lock().as_ref().is_some_and(|active| {
-                                    active.id == session_id && !active.stopping
-                                });
-                            if !is_current {
+                            let active = state.active.lock();
+                            if active
+                                .as_ref()
+                                .is_none_or(|session| session.id != session_id)
+                            {
                                 return;
                             }
                             let mut ui = state.ui.lock();
@@ -2189,7 +2074,8 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
     let mut asr_error_tx = Some(asr_error_tx);
     let mut local_error: Option<String> = None;
     let mut last_level_emit = Instant::now() - Duration::from_millis(100);
-    let mut auto_stop: Option<AutoStop> = None;
+    let mut stopped = None;
+    let mut auto_stop = None;
     let duration_limit = tokio::time::sleep(MAX_DICTATION_DURATION);
     tokio::pin!(duration_limit);
     let mut silence_tick = tokio::time::interval(Duration::from_secs(1));
@@ -2200,7 +2086,6 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         tokio::select! {
             _ = &mut duration_limit => {
                 auto_stop = Some(AutoStop::DurationLimit);
-                begin_auto_stop(&app, session_id, &audio_stop_tx, AutoStop::DurationLimit);
                 if connect_future.is_some() && recognition_error.is_none() {
                     recognition_error = Some("达到时长上限前实时识别尚未连接完成".into());
                 }
@@ -2227,7 +2112,6 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
                 match check_silence(silent_for) {
                     SilenceCheck::Stop => {
                         auto_stop = Some(AutoStop::Silence);
-                        begin_auto_stop(&app, session_id, &audio_stop_tx, AutoStop::Silence);
                         if connect_future.is_some() && recognition_error.is_none() {
                             recognition_error = Some("自动结束前实时识别尚未连接完成".into());
                         }
@@ -2255,10 +2139,10 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
             }
             control = control_rx.recv() => {
                 match control {
-                    Some(SessionControl::Stop) | None => {}
+                    Some(SessionControl::Stop(take)) => stopped = Some(take),
+                    None => {}
                     Some(SessionControl::RecordingFailed(error)) => local_error = Some(error),
                 }
-                let _ = audio_stop_tx.send(());
                 if connect_future.is_some() && recognition_error.is_none() {
                     recognition_error = Some("录音结束前实时识别尚未连接完成".into());
                 }
@@ -2267,18 +2151,7 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
             }
             maybe_pcm = audio_rx.recv() => {
                 let Some(pcm) = maybe_pcm else {
-                    let expected_stop = app
-                        .try_state::<AppState>()
-                        .and_then(|state| {
-                            state
-                                .active
-                                .lock()
-                                .as_ref()
-                                .filter(|active| active.id == session_id)
-                                .map(|active| active.stopping)
-                        })
-                        .unwrap_or(false);
-                    if !expected_stop {
+                    if app.try_state::<AppState>().is_some_and(|state| state.is_active(session_id)) {
                         local_error = Some("麦克风录音线程意外结束".into());
                     }
                     if connect_future.is_some() && recognition_error.is_none() {
@@ -2304,7 +2177,6 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
                     }
                     Err(error) => {
                         local_error = Some(error);
-                        let _ = audio_stop_tx.send(());
                         drop(connect_future.take());
                         break;
                     }
@@ -2358,12 +2230,8 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
                         } else {
                             asr_tx = Some(command_tx);
                             if let Some(state) = app.try_state::<AppState>() {
-                                let is_current = state
-                                    .active
-                                    .lock()
-                                    .as_ref()
-                                    .is_some_and(|active| active.id == session_id && !active.stopping);
-                                if is_current {
+                                let active = state.active.lock();
+                                if active.as_ref().is_some_and(|session| session.id == session_id) {
                                     let mut ui = state.ui.lock();
                                     ui.recognition_phase = "streaming".into();
                                     ui.volc_credential_status = VolcCredentialStatus::Verified;
@@ -2391,9 +2259,44 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         }
     }
 
-    // Capture.stop() joins the CoreAudio thread. Drain everything it emitted
-    // before channel close so the tail of the recording is never truncated.
-    while let Some(pcm) = audio_rx.recv().await {
+    // 自动停止、断流和写盘失败也走同一个交接点。如果手动停止刚好抢先，
+    // 控制队列里已有它冻结的快照，不得再读下一轮的 UI。
+    if stopped.is_none() {
+        if let Some(state) = app.try_state::<AppState>() {
+            state.stop_capture(&app, session_id, false, auto_stop);
+        }
+        while let Ok(control) = control_rx.try_recv() {
+            match control {
+                SessionControl::Stop(take) => stopped = Some(take),
+                SessionControl::RecordingFailed(error) => local_error = Some(error),
+            }
+        }
+    }
+    let StoppedTake {
+        live_transcript,
+        pinned,
+        is_cancel,
+        duration_ms,
+        auto_stop,
+    } = stopped.unwrap_or_else(|| StoppedTake {
+        live_transcript: String::new(),
+        pinned: false,
+        is_cancel: true,
+        duration_ms: recording_started.elapsed().as_millis() as u64,
+        auto_stop: None,
+    });
+    let target = if !is_cancel && still_the_latest_session(&app, session_id) {
+        delivery::freeze_delivery_target(
+            crate::overlay::current_input_target(&app),
+            crate::overlay::remembered_frontmost_app(),
+        )
+    } else {
+        None
+    };
+
+    // 正常等设备送完尾帧。驱动迟迟不退出时关闭接收端，仍把已排队的音频全部写完。
+    let deadline = tokio::time::Instant::now() + MIC_DRAIN_TIMEOUT;
+    while let Some(pcm) = next_tail_frame(&mut audio_rx, deadline).await {
         if let Err(error) =
             persist_local_pcm(&app, session_id, &mut recorder, &pcm, &mut last_level_emit)
         {
@@ -2409,7 +2312,6 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         }
     }
 
-    let is_cancel = cancel.load(Ordering::SeqCst);
     if is_cancel {
         drop(asr_tx.take());
         recognition_error = Some("用户已取消文字识别".into());
@@ -2425,72 +2327,14 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         }
     };
 
-    // 录音结束就把活动会话让出来。从这一刻起再按 Option+Space 走的是
-    // start()，新一轮立刻能开始，不用等上一轮的文字整理。
-    //
-    // 投递目标和实时转写也在同一时刻定格：这时用户还在他说话的那个输入框
-    // 里，界面上的 transcript 也还是这一轮的话。放行下一轮之后这两样都会变。
-    //
-    // 目标取「停表这一刻的前台」，不是胶囊弹出时的快照：用户中途换过应用时，
-    // 他现在待着的那个才是想写进去的地方。快照只在前台读不出来时兜底。
-    let target = delivery::freeze_delivery_target(
-        crate::overlay::current_input_target(&app),
-        crate::overlay::remembered_frontmost_app(),
-    );
-    let live_transcript = match app.try_state::<AppState>() {
-        Some(state) => state.ui.lock().transcript.clone(),
-        None => String::new(),
-    };
-    // 置顶标记也在这里取走：留给后台收尾去读的话，用户可能已经开了新一轮
-    // 并重新置顶，旧一轮就会把新一轮的待办标记抢走。
-    let pinned = take_session_pin(&app, session_id);
-    let session_guard = take_active_session(&app, session_id);
     let duration_ms = saved_audio
         .as_ref()
         .map(|audio| audio.duration_ms)
-        .or_else(|| {
-            session_guard
-                .as_ref()
-                .and_then(|session| session.started_at)
-                .map(|started| started.elapsed().as_millis() as u64)
-        })
-        .unwrap_or(0);
-    restore_output_mute(session_guard.and_then(|mut session| session.output_mute.take()));
+        .unwrap_or(duration_ms);
 
-    {
-        // 只在这一轮仍是用户眼前那一轮时改写胶囊。已经开了下一轮就
-        // 什么都不动：新一轮的「正在录音」不能被上一轮的「整理中」盖掉。
-        if let Some(state) = app.try_state::<AppState>() {
-            let mut ui = state.ui.lock();
-            if state.session_epoch.load(Ordering::SeqCst) != session_id {
-                // 用户已经开了更新的一轮，界面归它所有。
-            } else if is_cancel {
-                ui.phase = "idle".into();
-                ui.recognition_phase = "idle".into();
-                ui.audio_level = 0.0;
-                ui.recording_started_at_ms = 0;
-                ui.silence_stop_at_ms = 0;
-                ui.status = "正在保存已取消听写的本地录音…".into();
-                let _ = app.emit("jackvoice://level", 0.0_f32);
-                let _ = app.emit("jackvoice://state", ui.clone());
-            } else {
-                ui.phase = "finalizing".into();
-                ui.recognition_phase = "finalizing".into();
-                ui.audio_level = 0.0;
-                ui.recording_started_at_ms = 0;
-                ui.silence_stop_at_ms = 0;
-                ui.status = match auto_stop {
-                    Some(reason) => reason.finalizing_status(),
-                    None => "本地录音已完成，正在整理文字…".into(),
-                };
-                let _ = app.emit("jackvoice://level", 0.0_f32);
-                let _ = app.emit("jackvoice://state", ui.clone());
-            }
-        }
-    }
-
-    spawn_background_finalize(
-        app.clone(),
+    // 此任务已不占用快捷键，继续持有 _busy 直到本轮历史和投递都处理完。
+    finalize_and_report(
+        &app,
         FinalizeJob {
             session_id,
             record_id,
@@ -2507,24 +2351,23 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
             is_cancel,
             asr_tx,
         },
-    );
+    )
+    .await;
 }
 
-/// 录音结束、开始整理文字时取走活动会话。
-///
-/// 取走之后 `active` 为空，下一次 Option+Space 直接开新一轮；旧一轮的收尾
-/// 在后台继续跑。返回的会话里还带着这一轮的静音守卫，必须当场恢复。
-fn take_active_session(app: &AppHandle, session_id: u64) -> Option<ActiveSession> {
-    let state = app.try_state::<AppState>()?;
-    let mut active = state.active.lock();
-    if active
-        .as_ref()
-        .is_some_and(|session| session.id == session_id)
-    {
-        active.take()
-    } else {
-        None
+async fn next_tail_frame(
+    audio: &mut mpsc::Receiver<Vec<u8>>,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<u8>> {
+    if !audio.is_closed() {
+        if tokio::time::Instant::now() < deadline {
+            if let Ok(frame) = tokio::time::timeout_at(deadline, audio.recv()).await {
+                return frame;
+            }
+        }
+        audio.close();
     }
+    audio.recv().await
 }
 
 /// 一场听写里「录音结束之后」的全部素材：把收尾从录音任务里整个摘出来，
@@ -2552,21 +2395,19 @@ struct FinalizeJob {
     asr_tx: Option<mpsc::Sender<AsrCommand>>,
 }
 
-/// 把收尾丢进独立任务，并给 `background_finalize` 计数。
-///
-/// 计数不是装饰：录音一停 `active` 就释放了，自动补转写会以为「现在空着」
-/// 而插进来，于是两路识别同时开、同时往 history.json 里写。
-fn spawn_background_finalize(app: AppHandle, job: FinalizeJob) {
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-    state.background_finalize.fetch_add(1, Ordering::AcqRel);
-    tokio::spawn(async move {
-        finalize_and_report(&app, job).await;
-        if let Some(state) = app.try_state::<AppState>() {
-            state.background_finalize.fetch_sub(1, Ordering::AcqRel);
-        }
-    });
+/// 发送队列可能先于识别服务阻塞。把入队和等待最终结果纳入同一时限。
+async fn finish_asr(tx: mpsc::Sender<AsrCommand>, timeout: Duration) -> Result<String, String> {
+    tokio::time::timeout(timeout, async {
+        let (result_tx, result_rx) = oneshot::channel();
+        tx.send(AsrCommand::Finish(result_tx))
+            .await
+            .map_err(|_| "实时识别会话已经关闭".to_string())?;
+        result_rx
+            .await
+            .map_err(|_| "实时识别收尾任务意外结束".to_string())?
+    })
+    .await
+    .map_err(|_| "实时识别收尾超时".to_string())?
 }
 
 /// 一轮听写的完整收尾：等 ASR 最终结果 → 写历史 → 投递 → 报界面。
@@ -2593,24 +2434,16 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
         ..
     } = job;
 
-    // 先取这一轮的实时文本快照。监听回调在 session 结束后就不再写它了，
-    // 但用户可能已经开了新一轮、把 ui.transcript 清空，所以要在收尾
-    // 拿到任何结论之前先抄一份。
+    // 识别超时时保留停表时已有的实时文字，历史记录仍可用本地录音重试。
     let mut final_text = live_transcript;
     if local_error.is_none() && !is_cancel {
         if let Some(tx) = asr_tx {
-            let (result_tx, result_rx) = oneshot::channel();
-            if tx.send(AsrCommand::Finish(result_tx)).await.is_ok() {
-                match result_rx.await {
-                    Ok(Ok(text)) => {
-                        final_text = crate::hotwords::apply_replacements(&text, &replacement_rules);
-                        recognition_error = None;
-                    }
-                    Ok(Err(error)) => recognition_error = Some(error),
-                    Err(_) => recognition_error = Some("实时识别收尾任务意外结束".into()),
+            match finish_asr(tx, ASR_FINISH_TIMEOUT).await {
+                Ok(text) => {
+                    final_text = crate::hotwords::apply_replacements(&text, &replacement_rules);
+                    recognition_error = None;
                 }
-            } else {
-                recognition_error = Some("实时识别会话已经关闭".into());
+                Err(error) => recognition_error = Some(error),
             }
         }
     }
@@ -2739,6 +2572,9 @@ async fn deliver_finalized_text(
         return None;
     }
     let current_target = crate::overlay::current_input_target(app);
+    if !still_the_latest_session(app, session_id) {
+        return None;
+    }
     let reactivate_target = delivery::needs_reactivation(target, current_target.as_ref());
     crate::overlay::set_remembered_frontmost_app(target.cloned());
     crate::overlay::hide_overlay_for_delivery(app, reactivate_target);
@@ -2763,7 +2599,20 @@ async fn deliver_finalized_text(
     })
     .await
     .unwrap_or(delivery::InsertionProbe::Unknown);
-    Some(delivery::deliver_text_to(app, text, probe, target.map(|target| target.pid)).await)
+    if !still_the_latest_session(app, session_id) {
+        return None;
+    }
+    let app_for_check = app.clone();
+    Some(
+        delivery::deliver_text_if_current(
+            app,
+            text,
+            probe,
+            target.map(|target| target.pid),
+            move || still_the_latest_session(&app_for_check, session_id),
+        )
+        .await,
+    )
 }
 
 /// 这一轮还是不是最后开的那一轮？
@@ -2838,22 +2687,6 @@ fn mark_delivered(state: &AppState, session_id: u64) {
     }
 }
 
-/// 取走这一轮的置顶标记，只在这一轮仍是当前会话时动手。
-///
-/// `session_pinned` 是全局的「下一次结束要不要收入待办」。不核对轮次就
-/// `swap(false)` 的话，上一轮的收尾会把用户刚给新一轮点上的置顶清掉。
-fn take_session_pin(app: &AppHandle, session_id: u64) -> bool {
-    let Some(state) = app.try_state::<AppState>() else {
-        return false;
-    };
-    if state.session_epoch.load(Ordering::SeqCst) != session_id {
-        return false;
-    }
-    let pinned = state.session_pinned.swap(false, Ordering::Relaxed);
-    state.ui.lock().session_pinned = false;
-    pinned
-}
-
 /// 一轮收尾之后胶囊的去留。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinishedOverlay {
@@ -2923,9 +2756,10 @@ fn report_finalize(app: &AppHandle, report: FinalizeReport) {
     // 用户已经开了新一轮：这一轮的收尾只落历史，界面归新一轮所有。
     // 投递结果也不往胶囊上发：胶囊此刻显示的是新一轮，旧一轮的「已插入 /
     // 未插入」会把它收起或换成结果卡片。文字已经在历史记录里。
+    let active = state.active.lock();
     if !owns_ui(
         state.session_epoch.load(Ordering::SeqCst),
-        state.active.lock().is_some(),
+        active.is_some(),
         session_id,
     ) {
         eprintln!("[session] 第 {session_id} 轮收尾晚于新一轮结束，结果已写入历史");
@@ -2979,7 +2813,11 @@ fn report_finalize(app: &AppHandle, report: FinalizeReport) {
     let phase_is_error = ui.phase == "error";
     let _ = app.emit("jackvoice://state", ui.clone());
     drop(ui);
+    drop(active);
 
+    if !still_the_latest_session(app, session_id) {
+        return;
+    }
     match finished_overlay(
         phase_is_error,
         needs_copy_prompt,
@@ -3101,7 +2939,7 @@ fn fallback_notice(
         &preference.name
     };
     format!(
-        "首选麦克风「{preferred_name}」未连接，本次使用「{}」",
+        "首选麦克风「{preferred_name}」暂不可用，本次使用「{}」",
         actual.name
     )
 }
@@ -3344,13 +3182,207 @@ fn schedule_error_overlay_hide(app: &AppHandle, epoch: u64) {
 pub type SharedDelivery = DeliveryResult;
 
 #[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    fn session(
+        id: u64,
+        recording: bool,
+    ) -> (Option<ActiveSession>, mpsc::Receiver<SessionControl>) {
+        let (stop_tx, rx) = mpsc::channel(4);
+        (
+            Some(ActiveSession {
+                id,
+                stop_tx,
+                capture: None,
+                output_mute: None,
+                started_at: recording.then(Instant::now),
+            }),
+            rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_a_hung_start_and_late_ready_cannot_revive_it() {
+        let (mut active, mut controls) = session(1, false);
+        let mut ui = UiState {
+            phase: "starting".into(),
+            ..UiState::default()
+        };
+        let (tx, ready) = oneshot::channel();
+        let (_frame_tx, frame) = oneshot::channel();
+        let waiting = wait_for_microphone(ready, frame, &mut controls, MIC_START_TIMEOUT);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(
+            release_capture(&mut active, &mut ui, 1, false, None)
+                .unwrap()
+                .hide
+        );
+        assert!(active.is_none());
+        assert_eq!(ui.phase, "idle");
+        assert_eq!(ui.recognition_phase, "idle");
+        assert!(!tokio::time::timeout(Duration::from_millis(100), waiting)
+            .await
+            .unwrap()
+            .unwrap());
+        assert!(tx.send(Ok(())).is_err());
+    }
+
+    #[tokio::test]
+    async fn startup_needs_real_input_and_has_a_deadline_even_after_device_ready() {
+        for device_ready in [false, true] {
+            let (_active, mut controls) = session(1, false);
+            let (tx, ready) = oneshot::channel();
+            let (_frame_tx, frame) = oneshot::channel();
+            if device_ready {
+                tx.send(Ok(())).unwrap();
+            }
+            let error = wait_for_microphone(ready, frame, &mut controls, Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert!(error.contains("启动超时"));
+        }
+        let (_active, mut controls) = session(2, false);
+        let (tx, ready) = oneshot::channel();
+        let (frame_tx, frame) = oneshot::channel();
+        tx.send(Ok(())).unwrap();
+        frame_tx.send(()).unwrap();
+        assert!(
+            wait_for_microphone(ready, frame, &mut controls, MIC_START_TIMEOUT)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_wins_when_a_device_becomes_ready_at_the_same_time() {
+        let (mut active, mut controls) = session(1, false);
+        let (tx, ready) = oneshot::channel();
+        let (frame_tx, frame) = oneshot::channel();
+        tx.send(Ok(())).unwrap();
+        frame_tx.send(()).unwrap();
+        release_capture(&mut active, &mut UiState::default(), 1, true, None).unwrap();
+        assert!(
+            !wait_for_microphone(ready, frame, &mut controls, MIC_START_TIMEOUT)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn background_tasks_block_retries_only_until_the_last_one_finishes() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let first = TakeGuard::new(&counter);
+        let second = TakeGuard::new(&counter);
+        drop(second);
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        drop(first);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn stop_releases_the_slot_before_drain_and_freezes_the_correct_take() {
+        let (mut active, mut controls) = session(7, true);
+        let mut ui = UiState {
+            phase: "recording".into(),
+            transcript: "上一轮".into(),
+            session_pinned: true,
+            recording_started_at_ms: 100,
+            audio_level: 0.5,
+            ..UiState::default()
+        };
+        let result = release_capture(&mut active, &mut ui, 7, false, None).unwrap();
+        assert!(!result.hide);
+        assert!(active.is_none());
+        assert_eq!(ui.phase, "finalizing");
+        assert_eq!(ui.recording_started_at_ms, 0);
+        assert_eq!(ui.audio_level, 0.0);
+        assert!(!ui.session_pinned);
+        assert!(release_capture(&mut active, &mut ui, 7, false, None).is_none());
+        let (next, _next_rx) = session(8, true);
+        active = next;
+        ui.phase = "recording".into();
+        ui.transcript = "下一轮".into();
+        ui.session_pinned = true;
+        assert!(release_capture(&mut active, &mut ui, 7, true, None).is_none());
+        assert_eq!(active.unwrap().id, 8);
+        assert_eq!(ui.phase, "recording");
+        assert!(ui.session_pinned);
+        let SessionControl::Stop(take) = controls.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(take.live_transcript, "上一轮");
+        assert!(take.pinned && !take.is_cancel);
+    }
+
+    #[test]
+    fn cancel_and_auto_stop_have_distinct_delivery_and_ui_states() {
+        for cancel in [true, false] {
+            let (mut active, mut controls) = session(1, true);
+            let mut ui = UiState {
+                session_pinned: true,
+                ..UiState::default()
+            };
+            let auto = (!cancel).then_some(AutoStop::Silence);
+            let result = release_capture(&mut active, &mut ui, 1, cancel, auto).unwrap();
+            assert!(active.is_none());
+            assert_eq!(result.hide, cancel);
+            assert_eq!(ui.phase, if cancel { "idle" } else { "finalizing" });
+            let SessionControl::Stop(take) = controls.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(take.is_cancel, cancel);
+            assert_eq!(take.pinned, !cancel);
+            assert_eq!(take.auto_stop, auto);
+        }
+    }
+
+    #[tokio::test]
+    async fn stuck_audio_thread_cannot_hold_the_last_frames_hostage() {
+        let (tx, mut rx) = mpsc::channel(3);
+        tx.try_send(vec![1, 2]).unwrap();
+        tx.try_send(vec![3, 4]).unwrap();
+        let deadline = tokio::time::Instant::now();
+        assert_eq!(next_tail_frame(&mut rx, deadline).await, Some(vec![1, 2]));
+        assert!(tx.is_closed());
+        assert_eq!(next_tail_frame(&mut rx, deadline).await, Some(vec![3, 4]));
+        assert_eq!(next_tail_frame(&mut rx, deadline).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_normal_stop_accepts_the_device_tail_before_close() {
+        let (tx, mut rx) = mpsc::channel(3);
+        let deadline = tokio::time::Instant::now() + MIC_DRAIN_TIMEOUT;
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            tx.send(vec![2, 4]).await.unwrap();
+        });
+        assert_eq!(next_tail_frame(&mut rx, deadline).await, Some(vec![2, 4]));
+        assert_eq!(next_tail_frame(&mut rx, deadline).await, None);
+    }
+
+    #[tokio::test]
+    async fn asr_deadline_covers_both_a_full_queue_and_a_missing_reply() {
+        for full in [false, true] {
+            let (tx, _rx) = mpsc::channel(1);
+            if full {
+                tx.try_send(AsrCommand::Audio(vec![1, 2])).unwrap();
+            }
+            let error = finish_asr(tx, Duration::ZERO).await.unwrap_err();
+            assert!(error.contains("超时"));
+        }
+    }
+}
+
+#[cfg(test)]
 mod volc_connection_error_tests {
     use super::{check_silence, AutoStop, SilenceCheck, SPEECH_LEVEL_THRESHOLD};
     use super::{
         format_volc_connection_error, initial_volc_credential_status, route_finished_transcript,
-        stop_is_stuck, sync_resolved_input_device, update_audio_device_state, AppSettings,
+        sync_resolved_input_device, update_audio_device_state, AppSettings,
         FinishedTranscriptRoute, MicFallbackState, UiState, VolcCredentialStatus,
-        MAX_DICTATION_DURATION, STUCK_STOP_TIMEOUT,
+        MAX_DICTATION_DURATION,
     };
     use crate::audio::{ActiveInputDevice, AudioNotice, InputDeviceInfo, InputDevicePreference};
     use crate::session::{
@@ -3466,19 +3498,6 @@ mod volc_connection_error_tests {
         assert!(!owns_ui(3, true, 3));
         // 更早的一轮永远不拥有界面。
         assert!(!owns_ui(3, false, 2));
-    }
-
-    /// 收尾卡死必须能被判出来：否则 active 永远不释放，快捷键就变成
-    /// “按了没反应”，程序坞点击也会因为 is_live_dictation 一直为真被吞掉。
-    #[test]
-    fn detects_a_stuck_finalization() {
-        assert!(!stop_is_stuck(Duration::from_secs(0)));
-        assert!(!stop_is_stuck(Duration::from_secs(5)));
-        assert!(!stop_is_stuck(
-            STUCK_STOP_TIMEOUT - Duration::from_millis(1)
-        ));
-        assert!(stop_is_stuck(STUCK_STOP_TIMEOUT));
-        assert!(stop_is_stuck(STUCK_STOP_TIMEOUT + Duration::from_secs(30)));
     }
 
     #[test]

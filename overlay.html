@@ -27,7 +27,11 @@
         </button>
       </div>
       <div class="bar">
-      <button id="cancel-btn" class="icon-btn" title="取消">×</button>
+      <button id="cancel-btn" class="icon-btn" title="取消" aria-label="取消">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <path d="M6 6l12 12M18 6 6 18" />
+        </svg>
+      </button>
       <div class="content" id="drag-region">
         <div class="status-row">
           <div id="overlay-status" class="status">正在听写</div>
@@ -51,7 +55,15 @@
           <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V5h1a1 1 0 0 0 0-2H8a1 1 0 0 0 0 2h1v5.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17z" />
         </svg>
       </button>
-      <button id="confirm-btn" class="icon-btn primary" title="结束并确认">✓</button>
+      <button id="confirm-btn" class="icon-btn primary" title="结束并确认">
+        <svg class="finish-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m5 12 5 5L20 7" />
+        </svg>
+        <svg class="mic-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="9" y="2" width="6" height="13" rx="3" />
+          <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3" />
+        </svg>
+      </button>
       <button id="retry-btn" class="result-btn retry-btn hidden" title="重新尝试插入，保持剪贴板不变">重试</button>
       <button id="copy-btn" class="copy-btn hidden" title="复制到剪贴板">复制</button>
       </div>

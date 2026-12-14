@@ -305,6 +305,26 @@ body {
   font-size: 13px;
 }
 
+.capsule.starting .bar {
+  grid-template-columns: 28px minmax(0, 1fr);
+}
+
+.capsule:is(.finalizing, .error) .bar {
+  grid-template-columns: 28px minmax(0, 1fr) 28px;
+}
+
+.capsule:is(.starting, .finalizing, .error) :is(#audio-meter, #pin-btn),
+.capsule.starting #confirm-btn,
+.capsule:is(.finalizing, .error) .finish-icon,
+.capsule:not(.finalizing):not(.error) .mic-icon {
+  display: none;
+}
+
+.capsule.error .text {
+  text-overflow: ellipsis;
+  color: #f3f5f7;
+}
+
 .icon-btn:hover,
 .icon-btn.hovered {
   filter: brightness(1.08);

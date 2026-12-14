@@ -280,17 +280,18 @@ function showNotice(text: string) {
 }
 
 function renderPreview(state: UiState) {
-  if (state.phase === "error") {
-    // The status line carries the real error message; keep the preview quiet.
+  if (state.phase === "error" || state.phase === "starting") {
     const text = textEl();
     if (text) {
-      text.textContent = "本地录音发生错误";
+      text.textContent = state.phase === "error" ? state.status : "等待音频输入…";
+      text.title = text.textContent;
       text.classList.add("empty");
     }
     previewContent = "";
     setOverflowing(false);
     return;
   }
+  textEl()?.removeAttribute("title");
   setPreviewText(state.transcript || "");
 }
 
@@ -313,15 +314,15 @@ function renderStatus(state: UiState) {
     if (state.phase === "finalizing") status.textContent = "正在收入待办…";
     else status.textContent = "正在听写 · 待办事项";
   }
-  else if (state.phase === "starting") status.textContent = "启动录音中";
+  else if (state.phase === "starting") status.textContent = "正在启动麦克风";
   else if (state.phase === "connecting") status.textContent = "连接中";
   else if (state.phase === "recording") {
     if (state.recognitionPhase === "connecting") status.textContent = "录音中 · 连接中";
     else if (state.recognitionPhase === "streaming") status.textContent = "正在听写";
     else status.textContent = "本地录音中";
   }
-  else if (state.phase === "finalizing") status.textContent = "收尾中";
-  else if (state.phase === "error") status.textContent = state.status || "出错了";
+  else if (state.phase === "finalizing") status.textContent = "正在整理文字…";
+  else if (state.phase === "error") status.textContent = "听写未完成";
   else status.textContent = "待命";
 }
 
@@ -763,12 +764,10 @@ function applyState(state: UiState) {
 
   const root = capsule();
   if (root) {
-    root.classList.remove("recording", "finalizing", "error", "result");
-    if (
-      state.phase === "starting" ||
-      state.phase === "recording" ||
-      state.phase === "connecting"
-    ) {
+    root.classList.remove("starting", "recording", "finalizing", "error", "result");
+    if (state.phase === "starting") {
+      root.classList.add("starting");
+    } else if (state.phase === "recording" || state.phase === "connecting") {
       root.classList.add("recording");
     } else if (state.phase === "finalizing") {
       root.classList.add("finalizing");
@@ -781,6 +780,12 @@ function applyState(state: UiState) {
   renderClock();
 
   pinBtn()?.classList.toggle("active", Boolean(state.sessionPinned));
+  const confirm = document.querySelector<HTMLButtonElement>("#confirm-btn");
+  if (confirm) {
+    confirm.title = state.phase === "error" ? "重试听写"
+      : state.phase === "finalizing" ? "开始新听写" : "结束并确认";
+    confirm.setAttribute("aria-label", confirm.title);
+  }
 
   renderPreview(state);
 

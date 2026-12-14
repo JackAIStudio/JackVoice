@@ -560,31 +560,32 @@ function applyState(state: UiState) {
   if (kbd) kbd.textContent = formatShortcut(state.shortcut || "Alt+Space");
 
   const phase = state.phase || "idle";
-  const controlPhase = phase;
+  const canStart = phase === "idle" || phase === "finalizing";
   const consoleTitle = $("#console-title");
   if (consoleTitle) {
     if (phase === "recording") {
       consoleTitle.textContent = inputSignalNotice(phase, state.inputSignal)
         ?? (state.recognitionPhase === "streaming" ? "正在听写" : "正在录音");
     }
-    else if (phase === "starting") consoleTitle.textContent = "正在启动录音…";
+    else if (phase === "starting") consoleTitle.textContent = "正在启动麦克风…";
     else if (phase === "connecting") consoleTitle.textContent = "正在连接…";
-    else if (phase === "finalizing") consoleTitle.textContent = "正在整理文字…";
+    else if (phase === "finalizing") consoleTitle.textContent = "开始新听写";
     else if (phase === "error") consoleTitle.textContent = "重试听写";
     else consoleTitle.textContent = "开始听写";
   }
 
   const toggle = $("#toggle-btn") as HTMLButtonElement | null;
   if (toggle) {
-    toggle.className = `dictation-control ${controlPhase}`;
-    // 「正在整理文字」是后台在做的事，用户可以随时开始下一轮听写。
-    // 这里绝不能把按钮禁用掉：按下去就该立刻开新录音，而不是等上一轮整理完。
+    // 停止后立即恢复快捷键。上一轮的进度由胶囊和悬停提示显示。
+    toggle.className = `dictation-control ${canStart ? "idle" : phase}`;
     toggle.disabled = false;
-    toggle.title = inputSignalNotice(phase, state.inputSignal) || state.status || phaseLabel(phase);
+    toggle.title = phase === "starting" ? "取消启动"
+      : phase === "finalizing" ? "上一轮正在后台整理文字"
+      : inputSignalNotice(phase, state.inputSignal) || state.status || phaseLabel(phase);
     toggle.setAttribute("aria-pressed", String(phase === "starting" || phase === "recording"));
     toggle.setAttribute(
       "aria-label",
-      phase === "starting" || phase === "recording"
+      phase === "starting" ? "取消启动" : phase === "recording"
         ? "结束听写"
         : phase === "error"
             ? `重试听写：${state.status || "上次听写出错"}`
@@ -594,7 +595,7 @@ function applyState(state: UiState) {
     );
   }
 
-  kbd?.classList.toggle("hidden", phase !== "idle");
+  kbd?.classList.toggle("hidden", !canStart);
   syncDictationElapsed(phase);
 
   const notice = $("#dictation-notice");
@@ -833,7 +834,7 @@ function applyMicUi(state: UiState) {
       if (!state.selectedInputDeviceAvailable || state.usingInputDeviceFallback) {
         warning = true;
         message = actualName
-          ? `首选「${preferredName}」未连接，${actualLabel}「${actualName}」；恢复后下次听写会自动优先使用。`
+          ? `首选「${preferredName}」暂不可用，${actualLabel}「${actualName}」。`
           : `首选「${preferredName}」未连接，暂未检测到可用的备用麦克风。`;
       } else {
         message = actualName
@@ -2092,8 +2093,8 @@ async function refreshState() {
 
 async function toggleDictation() {
   try {
-    const state = await invoke<UiState>("toggle_dictation");
-    applyState(state);
+    // 与全局快捷键共用后端状态事件，避免较早的命令回包把界面改回上一轮。
+    await invoke("toggle_dictation");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     renderDictationError(message);
@@ -3088,6 +3089,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     onNativeShortcutCaptured(event.payload),
   );
   ensureSegments();
+  await listen<UiState>("jackvoice://state", (event) => applyState(event.payload));
   bindNav();
   bindHome();
   bindDict();
@@ -3123,7 +3125,6 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   }, 60_000);
 
-  await listen<UiState>("jackvoice://state", (event) => applyState(event.payload));
   await listen<number>("jackvoice://level", (event) => {
     if (currentState?.micTesting) {
       renderLevel(event.payload || 0);

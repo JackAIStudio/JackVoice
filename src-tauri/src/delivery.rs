@@ -108,6 +108,18 @@ pub async fn deliver_text_to<R: Runtime>(
     probe: InsertionProbe,
     target_pid: Option<i32>,
 ) -> DeliveryResult {
+    deliver_text_if_current(app, text, probe, target_pid, || true).await
+}
+
+/// 自动投递在等按键松开或剪贴板准备好时可能已开启新一轮。
+/// 若已写入临时剪贴板，仍须走完恢复流程，只跳过粘贴按键。
+pub(crate) async fn deliver_text_if_current<R: Runtime>(
+    app: &AppHandle<R>,
+    text: &str,
+    probe: InsertionProbe,
+    target_pid: Option<i32>,
+    is_current: impl Fn() -> bool + Send + 'static,
+) -> DeliveryResult {
     let text = text.trim();
     if text.is_empty() {
         return DeliveryResult {
@@ -136,6 +148,14 @@ pub async fn deliver_text_to<R: Runtime>(
                 message: "目标应用没有回到前台，本次未自动插入；可点击“重试”或手动复制。".into(),
             };
         }
+    }
+
+    if !is_current() {
+        return DeliveryResult {
+            pasted: false,
+            copied: false,
+            message: "听写已保存至历史记录。".into(),
+        };
     }
 
     // Keep the insertion mechanism identical to the original working path:
@@ -174,9 +194,10 @@ pub async fn deliver_text_to<R: Runtime>(
                         .into(),
                 };
             }
-            let paste_triggered = tokio::task::spawn_blocking(simulate_paste)
-                .await
-                .unwrap_or(false);
+            let paste_triggered =
+                tokio::task::spawn_blocking(move || is_current() && simulate_paste())
+                    .await
+                    .unwrap_or(false);
             if paste_triggered {
                 tokio::time::sleep(CLIPBOARD_RESTORE_DELAY).await;
             }
@@ -193,7 +214,7 @@ pub async fn deliver_text_to<R: Runtime>(
     };
 
     let consumed_flag = transaction.consumed_flag();
-    let paste_triggered = tokio::task::spawn_blocking(simulate_paste)
+    let paste_triggered = tokio::task::spawn_blocking(move || is_current() && simulate_paste())
         .await
         .unwrap_or(false);
 

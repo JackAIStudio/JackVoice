@@ -2,9 +2,11 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig, StreamError};
 use parking_lot::Mutex;
 use serde::Serialize;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, LazyLock};
+use std::thread;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -69,10 +71,20 @@ enum ControlMsg {
 /// How long to wait between reconnect attempts after the mic disappears mid-session.
 const RECONNECT_RETRY_WAIT: Duration = Duration::from_millis(500);
 
-/// Non-Send capture handle. The actual CPAL stream lives on a dedicated thread.
-pub struct AudioCapture {
-    stop_tx: Option<Sender<ControlMsg>>,
-    join: Option<JoinHandle<()>>,
+/// 只持有控制端。即使驱动仍卡在打开设备的系统调用里，也可以先请求停止。
+pub struct AudioCapture(Arc<CaptureControl>);
+
+struct CaptureControl {
+    tx: Sender<ControlMsg>,
+    stopped: AtomicBool,
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        // 正常运行时用消息唤醒 recv；设备打开中用标记阻止迟到的重试和通知。
+        self.0.stopped.store(true, Ordering::Release);
+        let _ = self.0.tx.send(ControlMsg::Stop);
+    }
 }
 
 impl AudioCapture {
@@ -102,27 +114,31 @@ impl AudioCapture {
     ///   rebuilds the stream (preferring the original device again, then the
     ///   default) so the dictation session can keep running.
     ///
-    /// Only when *no* input device exists at all does this return an error.
+    /// 返回控制端后异步通知启动结果，设备线程独占 CPAL 的 Stream。
     pub fn start_with_device<F, N>(
         preferred_device: Option<InputDevicePreference>,
         input_gain_db: f32,
         on_pcm: F,
         on_notice: N,
+        ready: impl FnOnce(Result<(), String>) + Send + 'static,
     ) -> Result<Self, AudioError>
     where
         F: FnMut(Vec<u8>) + Send + 'static,
         N: FnMut(AudioNotice) + Send + 'static,
     {
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let (control_tx, control_rx) = mpsc::channel::<ControlMsg>();
         let preferred = preferred_device.filter(|device| !device.id.trim().is_empty());
         let pcm_sink: PcmSink = Arc::new(Mutex::new(Box::new(on_pcm)));
         let notice_sink: NoticeSink = Arc::new(Mutex::new(Box::new(on_notice)));
 
         // The stream error callback reports into the same channel used for Stop.
-        let err_tx = control_tx.clone();
+        let control = Arc::new(CaptureControl {
+            tx: control_tx,
+            stopped: AtomicBool::new(false),
+        });
+        let capture = Self(control.clone());
 
-        let join = thread::Builder::new()
+        thread::Builder::new()
             .name("jackvoice-audio".into())
             .spawn(move || {
                 audio_thread(
@@ -130,36 +146,14 @@ impl AudioCapture {
                     input_gain_db,
                     pcm_sink,
                     notice_sink,
-                    err_tx,
+                    control,
                     control_rx,
-                    ready_tx,
+                    ready,
                 );
             })
             .map_err(|e| AudioError::Message(format!("无法创建录音线程：{e}")))?;
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                stop_tx: Some(control_tx),
-                join: Some(join),
-            }),
-            Ok(Err(err)) => {
-                let _ = join.join();
-                Err(AudioError::Message(err))
-            }
-            Err(_) => {
-                let _ = join.join();
-                Err(AudioError::Message("录音线程启动失败。".into()))
-            }
-        }
-    }
-
-    pub fn stop(mut self) {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(ControlMsg::Stop);
-        }
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        Ok(capture)
     }
 }
 
@@ -170,10 +164,13 @@ fn audio_thread(
     input_gain_db: f32,
     pcm_sink: PcmSink,
     notice_sink: NoticeSink,
-    err_tx: Sender<ControlMsg>,
+    control: Arc<CaptureControl>,
     control_rx: Receiver<ControlMsg>,
-    ready_tx: Sender<Result<(), String>>,
+    ready: impl FnOnce(Result<(), String>),
 ) {
+    if control.stopped.load(Ordering::Acquire) {
+        return;
+    }
     let host = cpal::default_host();
 
     // First start: prefer the user's chosen device, otherwise the system default.
@@ -181,15 +178,19 @@ fn audio_thread(
         &host,
         preferred.as_ref(),
         &pcm_sink,
-        &err_tx,
+        &control,
         input_gain_db,
     ) {
         Ok(started) => started,
         Err(err) => {
-            let _ = ready_tx.send(Err(err));
+            ready(Err(err));
             return;
         }
     };
+    // 迟到的启动结果直接销毁，不能继续录音或给新一轮发设备通知。
+    if control.stopped.load(Ordering::Acquire) {
+        return;
+    }
     emit_notice(
         &notice_sink,
         AudioNotice::CaptureStarted {
@@ -197,7 +198,7 @@ fn audio_thread(
             using_fallback: resolved.using_fallback,
         },
     );
-    let _ = ready_tx.send(Ok(()));
+    ready(Ok(()));
     let mut stream: Option<Stream> = Some(first_stream);
 
     loop {
@@ -215,9 +216,12 @@ fn audio_thread(
                     &host,
                     preferred.as_ref(),
                     &pcm_sink,
-                    &err_tx,
+                    &control,
                     input_gain_db,
                 );
+                if control.stopped.load(Ordering::Acquire) {
+                    return;
+                }
                 if rebuilt.is_none() {
                     // No usable mic right now; tell the UI, then keep retrying.
                     emit_notice(
@@ -236,11 +240,14 @@ fn audio_thread(
                         &host,
                         preferred.as_ref(),
                         &pcm_sink,
-                        &err_tx,
+                        &control,
                         input_gain_db,
                     );
                 }
                 let (new_stream, new_resolved) = rebuilt.unwrap();
+                if control.stopped.load(Ordering::Acquire) {
+                    return;
+                }
                 emit_notice(
                     &notice_sink,
                     AudioNotice::DeviceChanged {
@@ -273,10 +280,10 @@ fn try_rebuild_stream(
     host: &cpal::Host,
     preferred: Option<&InputDevicePreference>,
     pcm_sink: &PcmSink,
-    err_tx: &Sender<ControlMsg>,
+    control: &CaptureControl,
     input_gain_db: f32,
 ) -> Option<(Stream, ResolvedInput)> {
-    start_first_available_stream(host, preferred, pcm_sink, err_tx, input_gain_db).ok()
+    start_first_available_stream(host, preferred, pcm_sink, control, input_gain_db).ok()
 }
 
 fn emit_notice(sink: &NoticeSink, notice: AudioNotice) {
@@ -427,20 +434,49 @@ fn ordered_input_candidates(
     }
 }
 
+/// CoreAudio 打开外接麦克风时可能阻塞数十秒。重试时跳过仍在打开的那台，
+/// 继续按原顺序尝试备用设备；原调用返回后即可再用，不改用户的首选项。
+static OPENING_INPUTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+struct OpeningInput(String);
+
+impl OpeningInput {
+    fn claim(id: &str) -> Option<Self> {
+        OPENING_INPUTS
+            .lock()
+            .insert(id.to_owned())
+            .then(|| Self(id.to_owned()))
+    }
+}
+
+impl Drop for OpeningInput {
+    fn drop(&mut self) {
+        OPENING_INPUTS.lock().remove(&self.0);
+    }
+}
+
 fn start_first_available_stream(
     host: &cpal::Host,
     preferred: Option<&InputDevicePreference>,
     pcm_sink: &PcmSink,
-    err_tx: &Sender<ControlMsg>,
+    control: &CaptureControl,
     input_gain_db: f32,
 ) -> Result<(Stream, ResolvedInput), String> {
     let candidates = ordered_input_candidates(host, preferred)?;
     let mut failures = Vec::new();
-    for candidate in candidates {
+    for (index, mut candidate) in candidates.into_iter().enumerate() {
+        if control.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(_opening) = OpeningInput::claim(&candidate.info.id) else {
+            failures.push(format!("{}：仍在启动", candidate.info.name));
+            continue;
+        };
+        candidate.using_fallback |= index > 0;
         let stream = match build_input_stream(
             &candidate.device,
             pcm_sink.clone(),
-            err_tx.clone(),
+            control.tx.clone(),
             input_gain_db,
         ) {
             Ok(stream) => stream,
@@ -449,6 +485,9 @@ fn start_first_available_stream(
                 continue;
             }
         };
+        if control.stopped.load(Ordering::Acquire) {
+            break;
+        }
         if let Err(error) = stream.play() {
             failures.push(format!("{}：启动失败（{error}）", candidate.info.name));
             continue;
@@ -886,6 +925,29 @@ pub fn pcm16_level(pcm: &[u8]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_is_observable_even_while_a_device_is_opening() {
+        let (tx, rx) = mpsc::channel();
+        let control = Arc::new(CaptureControl {
+            tx,
+            stopped: AtomicBool::new(false),
+        });
+        let capture = AudioCapture(control.clone());
+        assert!(!control.stopped.load(Ordering::Acquire));
+        drop(capture);
+        assert!(control.stopped.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(ControlMsg::Stop)));
+    }
+
+    #[test]
+    fn retries_skip_only_the_blocked_device_and_can_reuse_it_afterwards() {
+        let blocked = OpeningInput::claim("blocked").unwrap();
+        assert!(OpeningInput::claim("blocked").is_none());
+        assert!(OpeningInput::claim("backup").is_some());
+        drop(blocked);
+        assert!(OpeningInput::claim("blocked").is_some());
+    }
 
     fn pcm16_peak(pcm: &[u8]) -> f64 {
         pcm.chunks_exact(2)
