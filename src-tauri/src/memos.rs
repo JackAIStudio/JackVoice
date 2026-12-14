@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -159,6 +160,48 @@ pub fn toggle_memo(app: &AppHandle, id: &str) -> Result<Vec<MemoItem>, String> {
     refresh_tray_badge(app, &memos);
     // 勾完成只改本地状态，不推的话手机上永远显示未完成。
     crate::memos_sync::schedule_push(app);
+    Ok(memos)
+}
+
+/// 批量更新指定条目的完成状态，返回实际发生变化的条数。
+fn apply_completed_state(memos: &mut [MemoItem], ids: &[String], completed: bool) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
+    let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut changed = 0usize;
+    for memo in memos.iter_mut() {
+        if targets.contains(memo.id.as_str()) && memo.completed != completed {
+            memo.completed = completed;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// 批量标为已完成或恢复为未完成（撤销批量完成时复用）。
+///
+/// 一次加锁、一次落盘、一次广播和云端推送，避免逐条调用引发多次写盘与推送冲突。
+pub fn set_memos_completed(
+    app: &AppHandle,
+    ids: &[String],
+    completed: bool,
+) -> Result<Vec<MemoItem>, String> {
+    let state = app.state::<crate::session::AppState>();
+    let dir = state.data_dir();
+    let (memos, changed) = with_memos_lock(|| {
+        let mut memos = load_memos(&dir);
+        let changed = apply_completed_state(&mut memos, ids, completed);
+        if changed > 0 {
+            save_memos(&dir, &memos)?;
+        }
+        Ok((memos, changed))
+    })?;
+    if changed > 0 {
+        let _ = app.emit(MEMOS_CHANGED_EVENT, &memos);
+        refresh_tray_badge(app, &memos);
+        crate::memos_sync::schedule_push(app);
+    }
     Ok(memos)
 }
 
@@ -360,5 +403,59 @@ mod tests {
         let raw = fs::read_to_string(dir.join(MEMOS_FILE)).unwrap();
         assert!(raw.contains("\"source\": \"clipboard\""));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_complete_updates_only_matching_items_and_is_idempotent() {
+        let mut memos = vec![
+            MemoItem {
+                id: "m-1".into(),
+                text: "第一条".into(),
+                created_at_ms: 1000,
+                completed: false,
+                source: SOURCE_VOICE.into(),
+            },
+            MemoItem {
+                id: "m-2".into(),
+                text: "第二条".into(),
+                created_at_ms: 2000,
+                completed: false,
+                source: SOURCE_MANUAL.into(),
+            },
+            MemoItem {
+                id: "m-3".into(),
+                text: "原本已完成".into(),
+                created_at_ms: 3000,
+                completed: true,
+                source: SOURCE_CLIPBOARD.into(),
+            },
+        ];
+
+        // 含重复 id、不存在的 id、以及本来已完成的 id：只计真正变化的那两条。
+        let ids = vec![
+            "m-1".into(),
+            "m-1".into(),
+            "m-2".into(),
+            "m-3".into(),
+            "missing".into(),
+        ];
+        assert_eq!(apply_completed_state(&mut memos, &ids, true), 2);
+        assert!(memos[0].completed);
+        assert!(memos[1].completed);
+        assert!(memos[2].completed);
+
+        // 再次标为已完成应幂等，不重复计数也不会反转状态。
+        assert_eq!(apply_completed_state(&mut memos, &ids, true), 0);
+        assert!(memos.iter().all(|m| m.completed));
+
+        // 撤销刚批量完成的两条，原本已完成的 m-3 必须保持完成状态。
+        let undo_ids = vec!["m-1".into(), "m-2".into()];
+        assert_eq!(apply_completed_state(&mut memos, &undo_ids, false), 2);
+        assert!(!memos[0].completed);
+        assert!(!memos[1].completed);
+        assert!(memos[2].completed);
+
+        // 空列表不修改任何条目。
+        assert_eq!(apply_completed_state(&mut memos, &[], true), 0);
     }
 }

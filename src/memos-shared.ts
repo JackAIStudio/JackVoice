@@ -119,6 +119,10 @@ export async function toggleMemo(id: string): Promise<MemoItem[]> {
   return await invoke<MemoItem[]>("toggle_memo", { id });
 }
 
+export async function setMemosCompleted(ids: string[], completed: boolean): Promise<MemoItem[]> {
+  return await invoke<MemoItem[]>("set_memos_completed", { ids, completed });
+}
+
 export async function deleteMemo(id: string): Promise<MemoItem[]> {
   return await invoke<MemoItem[]>("delete_memo", { id });
 }
@@ -139,26 +143,26 @@ function dismissUndoBar() {
 }
 
 /**
- * 删除后的撤销条。删除不可恢复，所以每次都留一条几秒钟的后悔窗口。
- * 挂在 body 上而不是列表里——列表随时会被重渲染清空，撤销条得活着。
+ * 底部撤销条。挂在 body 上而不是列表里——列表随时会被重渲染清空，撤销条得活着。
  */
-export function showUndoBar(memo: MemoItem, onRestored: (memos: MemoItem[]) => void) {
+function showActionUndoBar(message: string, onUndo: () => Promise<void>) {
   dismissUndoBar();
 
   const bar = document.createElement("div");
   bar.className = "undo-bar";
 
   const label = document.createElement("span");
-  label.textContent = "已删除";
+  label.textContent = message;
 
   const button = document.createElement("button");
   button.type = "button";
   button.textContent = "撤销";
   button.addEventListener("click", async () => {
+    button.disabled = true;
     try {
-      onRestored(await restoreMemo(memo));
+      await onUndo();
     } catch (err) {
-      console.error("restore memo failed", err);
+      console.error("undo action failed", err);
     }
     dismissUndoBar();
   });
@@ -166,6 +170,21 @@ export function showUndoBar(memo: MemoItem, onRestored: (memos: MemoItem[]) => v
   bar.append(label, button);
   document.body.appendChild(bar);
   undoTimer = window.setTimeout(dismissUndoBar, 5000);
+}
+
+/** 删除后的撤销条。删除不可恢复，所以每次都留一条几秒钟的后悔窗口。 */
+export function showUndoBar(memo: MemoItem, onRestored: (memos: MemoItem[]) => void) {
+  showActionUndoBar("已删除", async () => {
+    onRestored(await restoreMemo(memo));
+  });
+}
+
+/** 批量完成后的撤销条。一次完结多条若误触，点击即可全部还原回未完成。 */
+export function showCompleteUndoBar(ids: string[], onUndone: (memos: MemoItem[]) => void) {
+  if (ids.length === 0) return;
+  showActionUndoBar(`已完成 ${ids.length} 项`, async () => {
+    onUndone(await setMemosCompleted(ids, false));
+  });
 }
 
 /**

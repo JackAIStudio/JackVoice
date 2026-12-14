@@ -2,21 +2,46 @@ import { listen } from "@tauri-apps/api/event";
 import {
   MEMOS_CHANGED_EVENT,
   addMemo,
+  copyText,
   createMemoItem,
   loadMemos,
+  setMemosCompleted,
+  showCompleteUndoBar,
   showUndoBar,
   type MemoItem,
+  type MemoItemEvents,
 } from "./memos-shared";
 
 const listEl = () => document.querySelector<HTMLElement>("#memos-list");
 const countEl = () => document.querySelector<HTMLElement>("#memos-count");
 const inputEl = () => document.querySelector<HTMLTextAreaElement>("#memo-input");
 const submitBtn = () => document.querySelector<HTMLButtonElement>("#memo-submit");
+const batchToggleBtn = () => document.querySelector<HTMLButtonElement>("#memos-batch-toggle");
+const bulkBarEl = () => document.querySelector<HTMLElement>("#memos-bulk-bar");
+const selectAllBtn = () => document.querySelector<HTMLButtonElement>("#memos-select-all");
+const selectLabelEl = () => document.querySelector<HTMLElement>("#memos-select-label");
+const completeBtn = () => document.querySelector<HTMLButtonElement>("#memos-complete");
 
 /** 已完成区是否展开。面板是短命浮窗，这个状态不值得持久化。 */
 let showCompleted = false;
 /** 折叠切换要重渲染，但手上只有一份最新数据，留着复用。 */
 let currentMemos: MemoItem[] = [];
+/** 托盘小窗默认单击复制；按需进入批量选择模式，方便全选或挑几条一键完结。 */
+let batchMode = false;
+let completing = false;
+const selectedIds = new Set<string>();
+
+const INDICATOR_CHECK_SVG = `
+  <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <polyline points="20 6 9 17 4 12" />
+  </svg>
+`;
+
+const INDICATOR_DASH_SVG = `
+  <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <line x1="5" y1="12" x2="19" y2="12" />
+  </svg>
+`;
 
 const EMPTY_STATE = `
   <div class="empty-state">
@@ -29,6 +54,79 @@ const EMPTY_STATE = `
     <div class="empty-desc">听写时开启置顶，内容将自动收入</div>
   </div>
 `;
+
+function activeMemos(): MemoItem[] {
+  return currentMemos.filter((memo) => !memo.completed);
+}
+
+function pruneSelection(active: MemoItem[]) {
+  const valid = new Set(active.map((memo) => memo.id));
+  for (const id of Array.from(selectedIds)) {
+    if (!valid.has(id)) selectedIds.delete(id);
+  }
+  if (active.length === 0) {
+    batchMode = false;
+    selectedIds.clear();
+  }
+}
+
+function exitBatchMode() {
+  if (!batchMode && selectedIds.size === 0) return;
+  batchMode = false;
+  selectedIds.clear();
+  renderMemos(currentMemos);
+}
+
+function toggleBatchMode() {
+  if (batchMode) {
+    exitBatchMode();
+    return;
+  }
+  if (activeMemos().length === 0) return;
+  batchMode = true;
+  selectedIds.clear();
+  renderMemos(currentMemos);
+}
+
+function toggleSelect(id: string) {
+  if (selectedIds.has(id)) selectedIds.delete(id);
+  else selectedIds.add(id);
+  renderMemos(currentMemos);
+}
+
+function toggleSelectAll() {
+  const active = activeMemos();
+  if (active.length === 0) return;
+  const allSelected = active.every((memo) => selectedIds.has(memo.id));
+  if (allSelected) {
+    selectedIds.clear();
+  } else {
+    for (const memo of active) selectedIds.add(memo.id);
+  }
+  renderMemos(currentMemos);
+}
+
+async function completeSelected() {
+  if (completing) return;
+  const active = activeMemos();
+  const ids = active.filter((memo) => selectedIds.has(memo.id)).map((memo) => memo.id);
+  if (ids.length === 0) return;
+
+  completing = true;
+  renderMemos(currentMemos);
+  try {
+    const updated = await setMemosCompleted(ids, true);
+    batchMode = false;
+    selectedIds.clear();
+    completing = false;
+    renderMemos(updated);
+    showCompleteUndoBar(ids, (restored) => renderMemos(restored));
+  } catch (err) {
+    console.error("batch complete memos failed", err);
+    completing = false;
+    renderMemos(currentMemos);
+  }
+}
 
 /**
  * 已完成区。做过的条目不是垃圾，只是不该继续占着待办的位置，
@@ -51,6 +149,67 @@ function completedToggle(count: number): HTMLElement {
   return toggle;
 }
 
+function renderBatchControls(active: MemoItem[]) {
+  const toggle = batchToggleBtn();
+  if (toggle) {
+    toggle.hidden = active.length === 0;
+    toggle.classList.toggle("active", batchMode);
+    toggle.title = batchMode ? "退出批量选择" : "批量选择待办";
+    const span = toggle.querySelector("span");
+    if (span) span.textContent = batchMode ? "取消" : "批量";
+  }
+
+  const bulkBar = bulkBarEl();
+  if (bulkBar) {
+    bulkBar.hidden = !batchMode || active.length === 0;
+  }
+
+  const selectedCount = active.filter((memo) => selectedIds.has(memo.id)).length;
+  const allSelected = active.length > 0 && selectedCount === active.length;
+  const partialSelected = selectedCount > 0 && selectedCount < active.length;
+
+  const selectBtn = selectAllBtn();
+  if (selectBtn) {
+    const state = allSelected ? "all" : partialSelected ? "partial" : "none";
+    selectBtn.dataset.state = state;
+    selectBtn.setAttribute(
+      "aria-checked",
+      allSelected ? "true" : partialSelected ? "mixed" : "false",
+    );
+    selectBtn.title = allSelected ? "取消全选" : "全选未完成待办";
+    const indicator = selectBtn.querySelector<HTMLElement>(".select-indicator");
+    if (indicator) {
+      indicator.innerHTML =
+        state === "all" ? INDICATOR_CHECK_SVG : state === "partial" ? INDICATOR_DASH_SVG : "";
+    }
+  }
+
+  const selectLabel = selectLabelEl();
+  if (selectLabel) {
+    if (allSelected) selectLabel.textContent = `已全选 ${active.length} 项`;
+    else if (partialSelected) selectLabel.textContent = `已选 ${selectedCount}/${active.length}`;
+    else selectLabel.textContent = "全选";
+  }
+
+  const doneBtn = completeBtn();
+  if (doneBtn) {
+    const hasSelected = selectedCount > 0;
+    doneBtn.disabled = !hasSelected || completing;
+    doneBtn.classList.toggle("active", hasSelected);
+    doneBtn.title = hasSelected
+      ? allSelected
+        ? "将全部未完成待办标为已完成"
+        : "将选中的待办标为已完成"
+      : "选择待办后批量标为已完成";
+    const span = doneBtn.querySelector("span");
+    if (span) {
+      if (!hasSelected) span.textContent = "完成";
+      else if (allSelected) span.textContent = `完成全部 ${selectedCount}`;
+      else span.textContent = `完成 ${selectedCount} 项`;
+    }
+  }
+}
+
 function renderMemos(memos: MemoItem[]) {
   const container = listEl();
   if (!container) return;
@@ -58,6 +217,7 @@ function renderMemos(memos: MemoItem[]) {
 
   const active = memos.filter((memo) => !memo.completed);
   const completed = memos.filter((memo) => memo.completed);
+  pruneSelection(active);
 
   const countBadge = countEl();
   if (countBadge) {
@@ -65,26 +225,43 @@ function renderMemos(memos: MemoItem[]) {
     countBadge.classList.toggle("zero", active.length === 0);
   }
 
+  renderBatchControls(active);
+
   if (memos.length === 0) {
     container.innerHTML = EMPTY_STATE;
     return;
   }
 
-  const events = {
+  const baseEvents: MemoItemEvents = {
     onUpdated: (updated: MemoItem[]) => renderMemos(updated),
     onDeleted: (memo: MemoItem) => showUndoBar(memo, (updated) => renderMemos(updated)),
   };
 
+  if (batchMode) {
+    baseEvents.onRowClick = (memo: MemoItem, element: HTMLElement) => {
+      if (memo.completed) {
+        void copyText(memo.text, element);
+        return;
+      }
+      toggleSelect(memo.id);
+    };
+  }
+
   container.innerHTML = "";
   for (const memo of active) {
-    container.appendChild(createMemoItem(memo, events));
+    container.appendChild(
+      createMemoItem(memo, {
+        ...baseEvents,
+        selected: batchMode && selectedIds.has(memo.id),
+      }),
+    );
   }
 
   if (completed.length > 0) {
     container.appendChild(completedToggle(completed.length));
     if (showCompleted) {
       for (const memo of completed) {
-        container.appendChild(createMemoItem(memo, events));
+        container.appendChild(createMemoItem(memo, baseEvents));
       }
     }
   }
@@ -146,13 +323,38 @@ window.addEventListener("DOMContentLoaded", async () => {
       event.preventDefault();
       void submitInput();
     } else if (event.key === "Escape") {
-      resetComposer();
+      if (input.value) resetComposer();
+      else if (batchMode) exitBatchMode();
     }
   });
   submitBtn()?.addEventListener("click", () => void submitInput());
+  batchToggleBtn()?.addEventListener("click", () => toggleBatchMode());
+  selectAllBtn()?.addEventListener("click", () => toggleSelectAll());
+  completeBtn()?.addEventListener("click", () => void completeSelected());
 
-  // 面板是点托盘弹出的，打开就能直接敲字。
-  window.addEventListener("focus", () => inputEl()?.focus());
+  document.addEventListener("keydown", (event) => {
+    if (!batchMode) return;
+    if (event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement) {
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "a") {
+      const active = activeMemos();
+      if (active.length === 0) return;
+      event.preventDefault();
+      for (const memo of active) selectedIds.add(memo.id);
+      renderMemos(currentMemos);
+    } else if (event.key === "Escape") {
+      exitBatchMode();
+    }
+  });
+
+  // 面板是点托盘弹出的，打开就能直接敲字；失焦收起后退出批量态，下次打开回到默认单击复制。
+  window.addEventListener("focus", () => {
+    if (!batchMode) inputEl()?.focus();
+  });
+  window.addEventListener("blur", () => {
+    exitBatchMode();
+  });
 
   await refresh();
   autoGrow();

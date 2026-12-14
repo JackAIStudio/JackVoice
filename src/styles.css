@@ -2211,6 +2211,131 @@ input[type="range"]#gain-db {
   cursor: default;
 }
 
+.todos-bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 18px 8px 22px;
+  border-bottom: 1px solid var(--border);
+  background: #fafaf8;
+}
+
+.todos-bulk-bar[hidden],
+.todos-clear-selection[hidden] {
+  display: none;
+}
+
+.todos-bulk-left,
+.todos-bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.todos-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px 4px 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.todos-select-all:hover {
+  color: var(--text);
+}
+
+.todos-select-all[data-state="all"],
+.todos-select-all[data-state="partial"] {
+  color: var(--text);
+}
+
+/* 圆形代表「选择」，与每行左侧方形的「完成」勾选框区分语义。 */
+.todos-select-all .select-indicator {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.4px solid #c3c6bd;
+  background: transparent;
+  color: #fff;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.todos-select-all:hover .select-indicator {
+  border-color: var(--mint-dark);
+}
+
+.todos-select-all[data-state="partial"] .select-indicator {
+  border-color: var(--mint-dark);
+  background: #eaf6f1;
+  color: var(--mint-dark);
+}
+
+.todos-select-all[data-state="all"] .select-indicator {
+  border-color: var(--mint-dark);
+  background: var(--mint-dark);
+  color: #fff;
+}
+
+.todos-clear-selection {
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.todos-clear-selection:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.todos-complete {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.todos-complete.active {
+  border-color: var(--dark);
+  background: var(--dark);
+  color: #fff;
+}
+
+.todos-complete.active:hover:not(:disabled) {
+  opacity: 0.86;
+}
+
+.todos-complete:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
 .todos-list {
   min-height: 260px;
   max-height: calc(100vh - 268px);
@@ -2219,6 +2344,10 @@ input[type="range"]#gain-db {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.todos-bulk-bar:not([hidden]) + .todos-list {
+  max-height: calc(100vh - 314px);
 }
 
 .todos-empty {

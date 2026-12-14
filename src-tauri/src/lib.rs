@@ -743,6 +743,15 @@ fn toggle_memo(app: AppHandle, id: String) -> Result<Vec<crate::memos::MemoItem>
 }
 
 #[tauri::command]
+fn set_memos_completed(
+    app: AppHandle,
+    ids: Vec<String>,
+    completed: bool,
+) -> Result<Vec<crate::memos::MemoItem>, String> {
+    crate::memos::set_memos_completed(&app, &ids, completed)
+}
+
+#[tauri::command]
 fn delete_memo(app: AppHandle, id: String) -> Result<Vec<crate::memos::MemoItem>, String> {
     crate::memos::delete_memo(&app, &id)
 }
@@ -1006,6 +1015,7 @@ pub fn run() {
             add_memo,
             capture_clipboard_to_memo,
             toggle_memo,
+            set_memos_completed,
             delete_memo,
             restore_memo,
             clear_completed_memos,

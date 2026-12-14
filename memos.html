@@ -24,6 +24,13 @@
           <span class="memos-title">待办事项</span>
           <span class="memos-badge" id="memos-count" aria-label="未完成待办数">0</span>
         </div>
+        <button id="memos-batch-toggle" class="header-action-btn" type="button" title="批量选择待办" hidden>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 7 17l-5-5" />
+            <path d="m22 10-7.5 7.5L13 16" />
+          </svg>
+          <span>批量</span>
+        </button>
       </header>
 
       <div class="memos-compose">
@@ -41,6 +48,27 @@
             <line x1="12" y1="5" x2="12" y2="19" />
             <line x1="5" y1="12" x2="19" y2="12" />
           </svg>
+        </button>
+      </div>
+
+      <div id="memos-bulk-bar" class="memos-bulk-bar" hidden>
+        <button
+          id="memos-select-all"
+          class="memos-select-all"
+          type="button"
+          role="checkbox"
+          aria-checked="false"
+          title="全选未完成待办"
+        >
+          <span class="select-indicator" aria-hidden="true"></span>
+          <span id="memos-select-label">全选</span>
+        </button>
+        <button id="memos-complete" class="memos-complete" type="button" title="标为已完成" disabled>
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 7 17l-5-5" />
+            <path d="m22 10-7.5 7.5L13 16" />
+          </svg>
+          <span>完成</span>
         </button>
       </div>
 

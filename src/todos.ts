@@ -7,6 +7,8 @@ import {
   copyText,
   createMemoItem,
   loadMemos,
+  setMemosCompleted,
+  showCompleteUndoBar,
   showUndoBar,
   type MemoItem,
 } from "./memos-shared";
@@ -34,10 +36,23 @@ let showCompleted = false;
 let query = "";
 let currentMemos: MemoItem[] = [];
 /**
- * 勾出来准备批量复制的条目。左侧那个方框管「这事做完了」，
- * 这个管「这几条我要一起拿走」——两个语义分开，各用各的手势。
+ * 勾出来准备批量处理（完成或复制）的条目。左侧那个方框管「这条做完了」，
+ * 整行选择管「这几条我要一起处理」——两个语义分开，各用各的手势。
  */
 const selectedIds = new Set<string>();
+let completing = false;
+
+const INDICATOR_CHECK_SVG = `
+  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <polyline points="20 6 9 17 4 12" />
+  </svg>
+`;
+
+const INDICATOR_DASH_SVG = `
+  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <line x1="5" y1="12" x2="19" y2="12" />
+  </svg>
+`;
 
 const EMPTY_ALL = `
   <div class="todos-empty">
@@ -87,17 +102,67 @@ function pruneSelection() {
   }
 }
 
+/** 当前筛选结果中被选中的未完成项。批量操作永远只作用于用户眼前看得到的条目。 */
+function selectedIn(active: MemoItem[]): MemoItem[] {
+  return active.filter((memo) => selectedIds.has(memo.id));
+}
+
 /** 复制的目标：挑了就复制挑的，没挑就是当前筛选出的全部未完成项。 */
 function copyTargets(): MemoItem[] {
   const { active } = partition();
-  if (selectedIds.size === 0) return active;
-  return active.filter((memo) => selectedIds.has(memo.id));
+  const picked = selectedIn(active);
+  return picked.length > 0 ? picked : active;
 }
 
 function toggleSelect(id: string) {
   if (selectedIds.has(id)) selectedIds.delete(id);
   else selectedIds.add(id);
   render();
+}
+
+function toggleSelectAll() {
+  const { active } = partition();
+  if (active.length === 0) return;
+  const allSelected = active.every((memo) => selectedIds.has(memo.id));
+  if (allSelected) {
+    for (const memo of active) selectedIds.delete(memo.id);
+  } else {
+    for (const memo of active) selectedIds.add(memo.id);
+  }
+  render();
+}
+
+function clearSelection() {
+  if (selectedIds.size === 0) return;
+  selectedIds.clear();
+  render();
+}
+
+async function completeSelected() {
+  if (completing) return;
+  const { active } = partition();
+  const targets = selectedIn(active);
+  if (targets.length === 0) return;
+
+  const ids = targets.map((memo) => memo.id);
+  completing = true;
+  render();
+  try {
+    const updated = await setMemosCompleted(ids, true);
+    currentMemos = updated;
+    for (const id of ids) selectedIds.delete(id);
+    completing = false;
+    render();
+    showCompleteUndoBar(ids, (restored) => {
+      currentMemos = restored;
+      render();
+    });
+  } catch (err) {
+    console.error("batch complete memos failed", err);
+    completing = false;
+    render();
+    todoToast("批量完成失败，请稍后重试。", "error");
+  }
 }
 
 /**
@@ -132,17 +197,71 @@ function render() {
     count.textContent = query.trim() ? `${active.length} / ${activeTotal} 项` : `${activeTotal} 项`;
   }
 
+  const selectedActive = selectedIn(active);
+  const allSelected = active.length > 0 && selectedActive.length === active.length;
+  const partialSelected = selectedActive.length > 0 && selectedActive.length < active.length;
+
   // 按钮上直接写清会复制几条：挑了就报挑中的数，没挑就是全部未完成。
   // 范围始终可见，省得按下去才知道拿走了什么。
-  const targets = copyTargets();
+  const targets = selectedActive.length > 0 ? selectedActive : active;
   const copyButton = $("#todos-copy") as HTMLButtonElement | null;
   if (copyButton) {
     copyButton.disabled = targets.length === 0;
-    copyButton.title = selectedIds.size > 0 ? "复制挑中的待办" : "复制全部未完成待办";
+    copyButton.title = selectedActive.length > 0 ? "复制挑中的待办" : "复制全部未完成待办";
     const label = copyButton.querySelector("span");
     if (label) {
       label.textContent =
-        selectedIds.size > 0 ? `复制选中 ${targets.length} 项` : `复制全部 ${targets.length} 项`;
+        selectedActive.length > 0 ? `复制选中 ${targets.length} 项` : `复制全部 ${targets.length} 项`;
+    }
+  }
+
+  const bulkBar = $("#todos-bulk-bar");
+  if (bulkBar) {
+    bulkBar.hidden = active.length === 0;
+  }
+
+  const selectAllBtn = $("#todos-select-all") as HTMLButtonElement | null;
+  if (selectAllBtn) {
+    const state = allSelected ? "all" : partialSelected ? "partial" : "none";
+    selectAllBtn.dataset.state = state;
+    selectAllBtn.setAttribute(
+      "aria-checked",
+      allSelected ? "true" : partialSelected ? "mixed" : "false",
+    );
+    selectAllBtn.title = allSelected ? "取消全选" : "全选未完成待办";
+    const indicator = selectAllBtn.querySelector<HTMLElement>(".select-indicator");
+    if (indicator) {
+      indicator.innerHTML =
+        state === "all" ? INDICATOR_CHECK_SVG : state === "partial" ? INDICATOR_DASH_SVG : "";
+    }
+    const label = $("#todos-select-label");
+    if (label) {
+      if (allSelected) label.textContent = `已全选 ${active.length} 项`;
+      else if (partialSelected) label.textContent = `已选 ${selectedActive.length} / ${active.length}`;
+      else label.textContent = "全选";
+    }
+  }
+
+  const clearBtn = $("#todos-clear-selection") as HTMLButtonElement | null;
+  if (clearBtn) {
+    clearBtn.hidden = !partialSelected;
+  }
+
+  const completeBtn = $("#todos-complete") as HTMLButtonElement | null;
+  if (completeBtn) {
+    const hasSelected = selectedActive.length > 0;
+    completeBtn.disabled = !hasSelected || completing;
+    completeBtn.classList.toggle("active", hasSelected);
+    completeBtn.title = hasSelected
+      ? allSelected
+        ? "将全部未完成待办标为已完成"
+        : "将选中的待办标为已完成"
+      : "选择待办后批量标为已完成";
+    const label = completeBtn.querySelector("span");
+    if (label) {
+      if (!hasSelected) label.textContent = "标为已完成";
+      else if (allSelected) label.textContent = `完成全部 ${selectedActive.length} 项`;
+      else label.textContent = `完成选中 ${selectedActive.length} 项`;
     }
   }
 
@@ -329,9 +448,43 @@ async function syncFromPhone() {
   }
 }
 
-export async function initTodos() {  $("#todos-copy")?.addEventListener("click", () => void copyAll());
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement ||
+    target.isContentEditable
+  );
+}
+
+function isTodosViewActive(): boolean {
+  const viewActive = $("#view-memos")?.classList.contains("active") ?? false;
+  const settingsOpen = !($("#settings-modal")?.classList.contains("hidden") ?? true);
+  const onboardingOpen = !($("#onboarding")?.classList.contains("hidden") ?? true);
+  return viewActive && !settingsOpen && !onboardingOpen;
+}
+
+export async function initTodos() {
+  $("#todos-copy")?.addEventListener("click", () => void copyAll());
   $("#todos-submit")?.addEventListener("click", () => void submitInput());
   $("#todos-sync")?.addEventListener("click", () => void syncFromPhone());
+  $("#todos-select-all")?.addEventListener("click", () => toggleSelectAll());
+  $("#todos-clear-selection")?.addEventListener("click", () => clearSelection());
+  $("#todos-complete")?.addEventListener("click", () => void completeSelected());
+
+  document.addEventListener("keydown", (event) => {
+    if (!isTodosViewActive() || isEditableTarget(event.target)) return;
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "a") {
+      const { active } = partition();
+      if (active.length === 0) return;
+      event.preventDefault();
+      for (const memo of active) selectedIds.add(memo.id);
+      render();
+    } else if (event.key === "Escape") {
+      clearSelection();
+    }
+  });
 
   const input = $("#todos-input") as HTMLTextAreaElement | null;
   input?.addEventListener("input", () => {

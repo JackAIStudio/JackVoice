@@ -86,6 +86,43 @@ html, body {
   opacity: 0.35;
 }
 
+.header-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.56);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.header-action-btn[hidden] {
+  display: none;
+}
+
+.header-action-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.10);
+}
+
+.header-action-btn.active {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.10);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.header-action-btn.active svg {
+  display: none;
+}
+
 .completed-toggle {
   display: flex;
   align-items: center;
@@ -224,6 +261,106 @@ html, body {
   cursor: default;
 }
 
+.memos-bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px 7px 20px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+  flex-shrink: 0;
+}
+
+.memos-bulk-bar[hidden] {
+  display: none;
+}
+
+.memos-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 6px 3px 0;
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.65);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.memos-select-all:hover,
+.memos-select-all[data-state="all"],
+.memos-select-all[data-state="partial"] {
+  color: var(--text-primary);
+}
+
+/* 圆形代表「选择」，与条目左侧方形的「完成」勾选框区分语义。 */
+.memos-select-all .select-indicator {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1.2px solid rgba(255, 255, 255, 0.30);
+  background: transparent;
+  color: #16161a;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.memos-select-all:hover .select-indicator {
+  border-color: rgba(255, 255, 255, 0.65);
+}
+
+.memos-select-all[data-state="partial"] .select-indicator {
+  border-color: rgba(255, 255, 255, 0.68);
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--text-primary);
+}
+
+.memos-select-all[data-state="all"] .select-indicator {
+  border-color: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.92);
+  color: #16161a;
+}
+
+.memos-complete {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.48);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.memos-complete.active {
+  border-color: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.92);
+  color: #16161a;
+}
+
+.memos-complete.active:hover:not(:disabled) {
+  background: #ffffff;
+}
+
+.memos-complete:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
 .memos-list {
   flex: 1;
   overflow-y: auto;
@@ -258,6 +395,23 @@ html, body {
 .memo-item:hover {
   background: var(--item-hover);
   border-color: rgba(255, 255, 255, 0.10);
+}
+
+.memo-item.selected {
+  background: rgba(255, 255, 255, 0.095);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.memo-item.selected::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 2.5px;
+  height: 54%;
+  transform: translateY(-50%);
+  border-radius: 0 3px 3px 0;
+  background: rgba(255, 255, 255, 0.85);
 }
 
 .memo-checkbox {

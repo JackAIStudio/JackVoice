@@ -260,6 +260,40 @@
               </button>
             </div>
 
+            <div id="todos-bulk-bar" class="todos-bulk-bar" hidden>
+              <div class="todos-bulk-left">
+                <button
+                  id="todos-select-all"
+                  class="todos-select-all"
+                  type="button"
+                  role="checkbox"
+                  aria-checked="false"
+                  title="全选未完成待办"
+                >
+                  <span class="select-indicator" aria-hidden="true"></span>
+                  <span id="todos-select-label">全选</span>
+                </button>
+                <button id="todos-clear-selection" class="todos-clear-selection" type="button" hidden>
+                  取消选择
+                </button>
+              </div>
+              <div class="todos-bulk-actions">
+                <button
+                  id="todos-complete"
+                  class="todos-complete"
+                  type="button"
+                  title="将选中的待办标为已完成"
+                  disabled
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18 6 7 17l-5-5" />
+                    <path d="m22 10-7.5 7.5L13 16" />
+                  </svg>
+                  <span>标为已完成</span>
+                </button>
+              </div>
+            </div>
+
             <div id="todos-list" class="todos-list"></div>
           </div>
         </section>
