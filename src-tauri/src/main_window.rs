@@ -72,6 +72,9 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
 
     if let WindowEvent::CloseRequested { api, .. } = event {
         api.prevent_close();
+        if let Some(state) = window.try_state::<crate::session::AppState>() {
+            state.stop_mic_test(window.app_handle());
+        }
         if let Err(error) = window.hide() {
             eprintln!("[main-window] 隐藏主窗口失败：{error}");
         }

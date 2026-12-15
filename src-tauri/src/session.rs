@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
@@ -34,7 +33,7 @@ pub const MAX_INPUT_GAIN_DB: f32 = 24.0;
 const LOCAL_AUDIO_QUEUE_CAPACITY: usize = 4_096;
 const ASR_AUDIO_QUEUE_CAPACITY: usize = 8_192;
 const MAX_CONNECT_BACKLOG_BYTES: usize = 2 * 1024 * 1024;
-const MIC_START_TIMEOUT: Duration = Duration::from_secs(5);
+const MIC_START_TIMEOUT: Duration = audio::INPUT_START_LIMIT;
 const MIC_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ASR_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const ASR_FINISH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -158,6 +157,8 @@ pub struct UiState {
     pub selected_input_device_name: String,
     pub selected_input_device_available: bool,
     pub input_devices: Vec<InputDeviceInfo>,
+    /// 只在尝试打开时使用，不能把待连接设备当作正在录音的设备。
+    pub opening_input_device_name: String,
     /// The device currently capturing, or the device that would be selected
     /// if capture started now after the latest device refresh.
     pub active_input_device_id: String,
@@ -230,6 +231,7 @@ impl Default for UiState {
             selected_input_device_name: String::new(),
             selected_input_device_available: true,
             input_devices: Vec::new(),
+            opening_input_device_name: String::new(),
             active_input_device_id: String::new(),
             active_input_device_name: String::new(),
             using_input_device_fallback: false,
@@ -254,6 +256,12 @@ impl Default for UiState {
             auto_stop_reason: String::new(),
         }
     }
+}
+
+struct MicTest {
+    id: uuid::Uuid,
+    _capture: AudioCapture,
+    _cancel: oneshot::Sender<()>,
 }
 
 struct ActiveSession {
@@ -328,7 +336,7 @@ pub struct AppState {
     settings: Mutex<AppSettings>,
     ui: Mutex<UiState>,
     active: Mutex<Option<ActiveSession>>,
-    monitor: Mutex<Option<AudioCapture>>,
+    monitor: Mutex<Option<MicTest>>,
     mic_fallback_state: Mutex<MicFallbackState>,
     /// Prevents overlapping background sweeps of failed transcripts.
     retry_in_flight: AtomicBool,
@@ -564,12 +572,6 @@ impl AppState {
     }
 
     pub fn set_input_device(&self, device_id: String) -> Result<UiState, String> {
-        if self.active.lock().is_some() {
-            return Err("正在听写中，请结束本次听写后再切换麦克风。".into());
-        }
-        // Switching mic should release any temporary test capture.
-        self.stop_mic_test_internal();
-
         let mut devices = {
             let ui = self.ui.lock();
             ui.input_devices.clone()
@@ -589,172 +591,174 @@ impl AppState {
             .find(|device| device.id == device_id)
             .map(|device| device.name.clone())
             .unwrap_or_default();
+        let active = self.active.lock();
+        if active.is_some() {
+            return Err("正在听写中，请结束本次听写后再切换麦克风。".into());
+        }
+        if self.monitor.lock().is_some() {
+            return Err("请先停止麦克风测试再切换设备。".into());
+        }
         let mut settings = self.settings.lock();
-        settings.selected_input_device_id = device_id;
-        settings.selected_input_device_name = selected_name;
-        self.save_settings(&settings)?;
+        let mut next = settings.clone();
+        next.selected_input_device_id = device_id;
+        next.selected_input_device_name = selected_name;
+        self.save_settings(&next)?;
+        *settings = next;
         let mut ui = self.ui.lock();
+        ui.opening_input_device_name.clear();
         ui.input_devices = devices;
         apply_settings_to_ui(&mut ui, &settings);
         sync_resolved_input_device(&mut ui, &settings);
         self.mic_fallback_state.lock().unavailable_preference_id = None;
-        ui.status = if settings.selected_input_device_id.is_empty() {
-            "已设为自动选择，将跟随系统默认麦克风。".into()
-        } else {
-            format!("已优先选择麦克风：{}", settings.selected_input_device_name)
-        };
+        if ui.phase == "idle" {
+            ui.status = if settings.selected_input_device_id.is_empty() {
+                "已设为自动选择，将跟随系统默认麦克风。".into()
+            } else {
+                format!("已优先选择麦克风：{}", settings.selected_input_device_name)
+            };
+        }
         Ok(ui.clone())
     }
 
-    pub fn start_mic_test(&self, app: AppHandle) -> Result<UiState, String> {
-        if self.active.lock().is_some() {
-            return Err("正在听写中，请先结束听写再测试麦克风。".into());
-        }
-        if self.monitor.lock().is_some() {
-            return Ok(self.snapshot());
-        }
-
-        // The device list may be empty on a fresh launch (we no longer
-        // enumerate at startup). This is also the user-initiated moment where
-        // the TCC prompt may just have been granted, so refresh the list so
-        // the real microphone shows up. Best-effort: failure to list devices
-        // shouldn't block the test itself.
-        let _ = self.refresh_input_devices();
-
-        let (selected_device, mic_test_gain_db) = {
-            let settings = self.settings.lock();
-            (input_device_preference(&settings), settings.input_gain_db)
-        };
-
-        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(32);
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-
-        let app_for_notice = app.clone();
-        let on_notice = move |notice: audio::AudioNotice| {
-            if let Some(state) = app_for_notice.try_state::<AppState>() {
-                let ui = state.apply_audio_notice(&notice, false);
-                let _ = app_for_notice.emit("jackvoice://state", ui);
-            }
-        };
-
-        let capture = AudioCapture::start_with_device(
-            selected_device,
-            mic_test_gain_db,
-            move |pcm| {
-                let _ = audio_tx.try_send(pcm);
-            },
-            on_notice,
-            move |result| {
-                let _ = ready_tx.send(result);
-            },
-        )
-        .map_err(|error| error.to_string())?;
-
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err),
-            Err(_) => return Err("麦克风测试启动失败。".into()),
-        }
-
-        // CoreAudio can successfully create and play an input stream even
-        // after the user chose “Don't Allow”. The TCC authorization state is
-        // the source of truth; never turn a successful stream start into a
-        // false-positive permission result.
-        let microphone_authorization = crate::onboarding::microphone_authorization();
-        if !microphone_authorization.is_authorized() {
-            drop(capture);
-            let message = crate::onboarding::microphone_permission_error(microphone_authorization);
-            let ui = self.require_onboarding(&message)?;
-            let _ = app.emit("jackvoice://state", ui);
-            if let Err(error) = crate::main_window::show_main_window(&app) {
-                eprintln!("[main-window] 麦克风权限恢复窗口显示失败：{error}");
-            }
-            return Err(message);
-        }
-
+    pub async fn start_mic_test(&self, app: AppHandle) -> Result<Option<UiState>, String> {
+        // 首次测试可能要等用户在系统对话框授权，日常听写不需要等这么久。
+        let start_timeout = if crate::onboarding::microphone_authorization()
+            == crate::onboarding::MicrophoneAuthorization::NotDetermined
         {
+            Duration::from_secs(30)
+        } else {
+            MIC_START_TIMEOUT
+        };
+        let id = uuid::Uuid::new_v4();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        {
+            let active = self.active.lock();
+            if active.is_some() {
+                return Err("请先结束听写再测试麦克风。".into());
+            }
             let mut monitor = self.monitor.lock();
-            *monitor = Some(capture);
-        }
-
-        {
+            if monitor.is_some() {
+                return Err("麦克风正在测试中。".into());
+            }
+            let settings = self.settings.lock();
+            let meter_app = app.clone();
+            let notice_app = app.clone();
+            let mut last_emit = Instant::now() - Duration::from_millis(100);
+            let capture = AudioCapture::start_with_device(
+                input_device_preference(&settings),
+                start_timeout,
+                settings.input_gain_db,
+                move |pcm| {
+                    // 回调由协调线程派发，设备的实时音频回调不做界面更新。
+                    if last_emit.elapsed() < Duration::from_millis(50) {
+                        return;
+                    }
+                    last_emit = Instant::now();
+                    let Some(state) = meter_app.try_state::<AppState>() else {
+                        return;
+                    };
+                    let monitor = state.monitor.lock();
+                    if monitor.as_ref().is_none_or(|test| test.id != id) {
+                        return;
+                    }
+                    let mut ui = state.ui.lock();
+                    ui.audio_level = audio::pcm16_level(&pcm);
+                    let _ = meter_app.emit("jackvoice://level", ui.audio_level);
+                    let _ = meter_app.emit("jackvoice://state", ui.clone());
+                },
+                move |notice| {
+                    let Some(state) = notice_app.try_state::<AppState>() else {
+                        return;
+                    };
+                    let monitor = state.monitor.lock();
+                    if monitor.as_ref().is_some_and(|test| test.id == id) {
+                        let ui = state.apply_audio_notice(&notice, false);
+                        let _ = notice_app.emit("jackvoice://state", ui);
+                    }
+                },
+                move |result| {
+                    let _ = ready_tx.send(result);
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            *monitor = Some(MicTest {
+                id,
+                _capture: capture,
+                _cancel: cancel_tx,
+            });
             let mut ui = self.ui.lock();
             ui.mic_testing = true;
+            ui.active_input_device_name.clear();
+            ui.active_input_device_id.clear();
+            ui.opening_input_device_name.clear();
             ui.audio_level = 0.0;
-            ui.status = if ui.active_input_device_name.is_empty() {
-                "麦克风测试中。对着麦说话，确认波形是否跳动。".into()
-            } else if ui.using_input_device_fallback {
-                format!(
-                    "正在测试备用麦克风「{}」。首选设备恢复后会自动优先使用。",
-                    ui.active_input_device_name
-                )
-            } else {
-                format!(
-                    "正在测试「{}」。对着麦说话确认音量条会跳动。",
-                    ui.active_input_device_name
-                )
-            };
             let _ = app.emit("jackvoice://state", ui.clone());
-            let _ = app.emit("jackvoice://level", 0.0_f32);
         }
 
-        // Important: start_mic_test is a sync Tauri command (main thread).
-        // Do not call tokio::spawn here; there is no runtime on this thread and it panics.
-        let app_for_task = app.clone();
-        thread::Builder::new()
-            .name("jackvoice-mic-test-meter".into())
-            .spawn(move || {
-                let mut last_emit = Instant::now() - Duration::from_millis(100);
-                while let Some(pcm) = audio_rx.blocking_recv() {
-                    let level = audio::pcm16_level(&pcm);
-                    if let Some(state) = app_for_task.try_state::<AppState>() {
-                        if state.monitor.lock().is_none() {
-                            break;
-                        }
-                        let mut ui = state.ui.lock();
-                        ui.mic_testing = true;
-                        ui.audio_level = level;
-                        if last_emit.elapsed() >= Duration::from_millis(50) {
-                            last_emit = Instant::now();
-                            let _ = app_for_task.emit("jackvoice://level", level);
-                            let _ = app_for_task.emit("jackvoice://state", ui.clone());
-                        }
-                    } else {
-                        break;
-                    }
+        // 测试启动也必须能取消。停止、切到听写、新测试都不能被迟到的结果覆盖。
+        let result = tokio::select! {
+            biased;
+            _ = cancel_rx => return Ok(None),
+            result = ready_rx => result.unwrap_or_else(|_| Err("麦克风测试启动失败。".into())),
+            _ = tokio::time::sleep(start_timeout) => Err("麦克风测试启动超时。".into()),
+        };
+        let authorization = crate::onboarding::microphone_authorization();
+        if !authorization.is_authorized() || result.is_err() {
+            if !self.end_mic_test(Some(id), &app) {
+                return Ok(None);
+            }
+            // 部分 CoreAudio 驱动在权限被拒后仍返回静音帧，必须以系统授权为准。
+            if !authorization.is_authorized() {
+                let message = crate::onboarding::microphone_permission_error(authorization);
+                let ui = self.require_onboarding(&message)?;
+                let _ = app.emit("jackvoice://state", ui);
+                if let Err(error) = crate::main_window::show_main_window(&app) {
+                    eprintln!("[main-window] 麦克风权限恢复窗口显示失败：{error}");
                 }
-
-                if let Some(state) = app_for_task.try_state::<AppState>() {
-                    let mut ui = state.ui.lock();
-                    ui.mic_testing = false;
-                    ui.audio_level = 0.0;
-                    if ui.phase == "idle" {
-                        ui.status = "麦克风测试已停止。".into();
-                    }
-                    let _ = app_for_task.emit("jackvoice://level", 0.0_f32);
-                    let _ = app_for_task.emit("jackvoice://state", ui.clone());
-                }
-            })
-            .map_err(|e| format!("无法启动麦克风电平监听：{e}"))?;
-
-        Ok(self.snapshot())
+                return Err(message);
+            }
+            result?;
+        }
+        // 首次授权通过后再填充下拉列表。刷新不得改写正在测试的实际输入。
+        let _ = self.refresh_input_devices();
+        let monitor = self.monitor.lock();
+        Ok(monitor
+            .as_ref()
+            .filter(|test| test.id == id)
+            .map(|_| self.snapshot()))
     }
 
-    pub fn stop_mic_test(&self, app: AppHandle) -> Result<UiState, String> {
-        self.stop_mic_test_internal();
+    pub fn stop_mic_test<R: tauri::Runtime>(&self, app: &AppHandle<R>) -> UiState {
+        self.end_mic_test(None, app);
+        self.snapshot()
+    }
+
+    fn end_mic_test<R: tauri::Runtime>(
+        &self,
+        expected: Option<uuid::Uuid>,
+        app: &AppHandle<R>,
+    ) -> bool {
+        let mut monitor = self.monitor.lock();
+        if monitor
+            .as_ref()
+            .is_none_or(|test| expected.is_some_and(|id| id != test.id))
+        {
+            return false;
+        }
+        monitor.take();
+        let settings = self.settings.lock();
         let mut ui = self.ui.lock();
         ui.mic_testing = false;
         ui.audio_level = 0.0;
+        ui.opening_input_device_name.clear();
+        sync_resolved_input_device(&mut ui, &settings);
         if ui.phase == "idle" {
             ui.status = "麦克风测试已停止。".into();
         }
         let _ = app.emit("jackvoice://level", 0.0_f32);
         let _ = app.emit("jackvoice://state", ui.clone());
-        Ok(ui.clone())
-    }
-
-    fn stop_mic_test_internal(&self) {
-        self.monitor.lock().take();
+        true
     }
 
     /// 保存当前唯一识别服务（豆包流式录音识别）的连接配置。
@@ -1526,14 +1530,14 @@ impl AppState {
     }
 
     async fn start(&self, app: AppHandle) -> Result<UiState, String> {
-        self.stop_mic_test_internal();
-        let settings = self.settings.lock().clone();
         let (stop_tx, mut stop_rx) = mpsc::channel::<SessionControl>(4);
-        let session_id = {
+        let (session_id, settings) = {
             let mut active = self.active.lock();
             if active.is_some() {
                 return Ok(self.snapshot());
             }
+            self.monitor.lock().take();
+            let settings = self.settings.lock().clone();
             // 只有成功占用麦克风的请求才能更新轮次，重复按键不能让当前会话失效。
             let mut ui = self.ui.lock();
             let id = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1546,6 +1550,11 @@ impl AppState {
             });
             ui.session_pinned = false;
             ui.phase = "starting".into();
+            ui.mic_testing = false;
+            ui.active_input_device_id.clear();
+            ui.active_input_device_name.clear();
+            ui.opening_input_device_name.clear();
+            ui.using_input_device_fallback = false;
             ui.input_activity = InputActivity::default();
             ui.input_signal = InputSignal::Quiet;
             ui.recognition_phase = if settings.volc_api_key.trim().is_empty() {
@@ -1553,7 +1562,7 @@ impl AppState {
             } else {
                 "connecting".into()
             };
-            ui.status = "正在启动麦克风…".into();
+            ui.status = "等待音频输入…".into();
             ui.transcript.clear();
             ui.last_delivery_message.clear();
             ui.audio_level = 0.0;
@@ -1562,7 +1571,7 @@ impl AppState {
             ui.silence_stop_at_ms = 0;
             ui.auto_stop_reason.clear();
             let _ = app.emit("jackvoice://state", ui.clone());
-            id
+            (id, settings)
         };
 
         // The recorder exists before CoreAudio starts. Once the first PCM frame
@@ -1599,6 +1608,7 @@ impl AppState {
         let mut overflow_reported = false;
         let capture = AudioCapture::start_with_device(
             selected_device,
+            MIC_START_TIMEOUT,
             dictation_gain_db,
             move |pcm| match audio_tx.try_send(pcm) {
                 Ok(()) => {
@@ -1631,7 +1641,7 @@ impl AppState {
             session.capture = Some(capture);
         }
 
-        // 常规启动很快，只有慢启动时才提前显示胶囊，给用户可见的取消入口。
+        // 正常启动和短暂的音频恢复直接进录音态。较慢时提前显示可取消的胶囊。
         let (ready, shown) = {
             let wait = wait_for_microphone(
                 audio_ready_rx,
@@ -1643,7 +1653,7 @@ impl AppState {
             let mut shown = false;
             let ready = tokio::select! {
                 result = &mut wait => result,
-                _ = tokio::time::sleep(Duration::from_millis(350)) => {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
                     if self.is_active(session_id) {
                         crate::overlay::show_overlay(&app);
                         shown = true;
@@ -1828,6 +1838,7 @@ fn release_capture(
         drop(session.capture.take());
     }
     ui.session_pinned = false;
+    ui.opening_input_device_name.clear();
     ui.phase = if hide { "idle" } else { "finalizing" }.into();
     ui.recognition_phase = ui.phase.clone();
     ui.status = if hide {
@@ -2901,6 +2912,10 @@ fn find_selected_input_device<'a>(
 }
 
 fn sync_resolved_input_device(ui: &mut UiState, settings: &AppSettings) {
+    // 刷新列表只能预测空闲时的下次输入，不能覆盖录音线程报告的实际设备。
+    if ui.is_live_dictation() || ui.mic_testing {
+        return;
+    }
     let selected = find_selected_input_device(&ui.input_devices, settings);
     ui.selected_input_device_available =
         settings.selected_input_device_id.is_empty() || selected.is_some();
@@ -2908,7 +2923,7 @@ fn sync_resolved_input_device(ui: &mut UiState, settings: &AppSettings) {
         ui.input_devices
             .iter()
             .find(|device| device.is_default)
-            .or_else(|| ui.input_devices.first())
+            .or_else(|| ui.input_devices.iter().find(|device| !device.is_virtual))
     });
     if let Some(device) = resolved {
         ui.active_input_device_id = device.id.clone();
@@ -2933,15 +2948,7 @@ fn fallback_notice(
     preference: &InputDevicePreference,
     actual: &audio::ActiveInputDevice,
 ) -> String {
-    let preferred_name = if preference.name.trim().is_empty() {
-        &preference.id
-    } else {
-        &preference.name
-    };
-    format!(
-        "首选麦克风「{preferred_name}」暂不可用，本次使用「{}」",
-        actual.name
-    )
+    format!("{} 暂不可用，已切换到 {}", preference.name, actual.name)
 }
 
 fn update_audio_device_state(
@@ -2951,13 +2958,29 @@ fn update_audio_device_state(
     notice: &audio::AudioNotice,
 ) -> Option<String> {
     match notice {
+        audio::AudioNotice::Opening { .. } => {}
         audio::AudioNotice::DeviceLost { .. } => ui.input_activity.disconnected(),
         audio::AudioNotice::CaptureStarted { .. } | audio::AudioNotice::DeviceChanged { .. } => {
             ui.input_activity.connected(Instant::now());
         }
     }
     ui.input_signal = ui.input_activity.signal(Instant::now());
+    ui.opening_input_device_name.clear();
     match notice {
+        audio::AudioNotice::Opening {
+            device,
+            using_fallback,
+        } => {
+            ui.opening_input_device_name = device.name.clone();
+            if ui.phase == "starting" {
+                ui.status = if *using_fallback && preference.is_some() {
+                    format!("正在尝试备用 · {}", device.name)
+                } else {
+                    "等待音频输入…".into()
+                };
+            }
+            None
+        }
         audio::AudioNotice::CaptureStarted {
             actual,
             using_fallback,
@@ -3603,6 +3626,65 @@ mod volc_connection_error_tests {
     }
 
     #[test]
+    fn opening_does_not_claim_recording_and_refresh_keeps_the_actual_input() {
+        let settings = AppSettings {
+            selected_input_device_id: "coreaudio:dji".into(),
+            selected_input_device_name: "DJI MIC MINI".into(),
+            ..Default::default()
+        };
+        let preferred = super::input_device_preference(&settings).unwrap();
+        let mut ui = UiState {
+            phase: "starting".into(),
+            input_devices: vec![InputDeviceInfo {
+                id: preferred.id.clone(),
+                name: preferred.name.clone(),
+                is_default: true,
+                is_virtual: false,
+            }],
+            ..Default::default()
+        };
+        let mut fallback = MicFallbackState::default();
+        let backup = ActiveInputDevice {
+            id: "coreaudio:built-in".into(),
+            name: "MacBook Pro麦克风".into(),
+        };
+        update_audio_device_state(
+            &mut ui,
+            &mut fallback,
+            Some(&preferred),
+            &AudioNotice::Opening {
+                device: backup.clone(),
+                using_fallback: true,
+            },
+        );
+        sync_resolved_input_device(&mut ui, &settings);
+        assert!(ui.active_input_device_id.is_empty());
+        assert_eq!(ui.opening_input_device_name, backup.name);
+        assert_eq!(ui.status, "正在尝试备用 · MacBook Pro麦克风");
+        update_audio_device_state(
+            &mut ui,
+            &mut fallback,
+            Some(&preferred),
+            &AudioNotice::CaptureStarted {
+                actual: backup.clone(),
+                using_fallback: true,
+            },
+        );
+        assert!(ui.opening_input_device_name.is_empty());
+        ui.phase = "recording".into();
+        sync_resolved_input_device(&mut ui, &settings);
+        assert_eq!(ui.active_input_device_id, backup.id);
+        assert!(ui.using_input_device_fallback);
+        ui.phase = "idle".into();
+        ui.mic_testing = true;
+        sync_resolved_input_device(&mut ui, &settings);
+        assert_eq!(ui.active_input_device_id, backup.id);
+        ui.mic_testing = false;
+        sync_resolved_input_device(&mut ui, &settings);
+        assert_eq!(ui.active_input_device_id, preferred.id);
+    }
+
+    #[test]
     fn input_signal_tracks_device_loss_and_fallback_recovery() {
         use super::{InputSignal, Instant};
 
@@ -3663,6 +3745,7 @@ mod volc_connection_error_tests {
                 id: "coreaudio:macbook".into(),
                 name: "MacBook Pro 麦克风".into(),
                 is_default: true,
+                is_virtual: false,
             }],
             ..UiState::default()
         };

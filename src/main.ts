@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { initTodos } from "./todos";
 import { addMemo } from "./memos-shared";
-import { inputSignalNotice, type InputSignal } from "./input-signal";
+import { inputStatusLabel, type InputSignal } from "./input-signal";
 
 type InputDeviceInfo = { id: string; name: string; isDefault: boolean };
 
@@ -34,6 +34,7 @@ type UiState = {
   selectedInputDeviceAvailable: boolean;
   inputDevices: InputDeviceInfo[];
   activeInputDeviceId: string;
+  openingInputDeviceName?: string;
   activeInputDeviceName: string;
   usingInputDeviceFallback: boolean;
   audioLevel: number;
@@ -562,13 +563,9 @@ function applyState(state: UiState) {
   const phase = state.phase || "idle";
   const canStart = phase === "idle" || phase === "finalizing";
   const consoleTitle = $("#console-title");
+  const inputLabel = inputStatusLabel(state);
   if (consoleTitle) {
-    if (phase === "recording") {
-      consoleTitle.textContent = inputSignalNotice(phase, state.inputSignal)
-        ?? (state.recognitionPhase === "streaming" ? "正在听写" : "正在录音");
-    }
-    else if (phase === "starting") consoleTitle.textContent = "正在启动麦克风…";
-    else if (phase === "connecting") consoleTitle.textContent = "正在连接…";
+    if (inputLabel && phase !== "error") consoleTitle.textContent = inputLabel;
     else if (phase === "finalizing") consoleTitle.textContent = "开始新听写";
     else if (phase === "error") consoleTitle.textContent = "重试听写";
     else consoleTitle.textContent = "开始听写";
@@ -579,9 +576,9 @@ function applyState(state: UiState) {
     // 停止后立即恢复快捷键。上一轮的进度由胶囊和悬停提示显示。
     toggle.className = `dictation-control ${canStart ? "idle" : phase}`;
     toggle.disabled = false;
-    toggle.title = phase === "starting" ? "取消启动"
+    toggle.title = phase === "starting" ? `${inputLabel} · 取消启动`
       : phase === "finalizing" ? "上一轮正在后台整理文字"
-      : inputSignalNotice(phase, state.inputSignal) || state.status || phaseLabel(phase);
+      : phase === "recording" && inputLabel ? inputLabel : state.status || phaseLabel(phase);
     toggle.setAttribute("aria-pressed", String(phase === "starting" || phase === "recording"));
     toggle.setAttribute(
       "aria-label",
@@ -798,7 +795,7 @@ function applyMicUi(state: UiState) {
   const selectionLocked = dictationActive || state.micTesting;
   const select = $("#mic-select") as HTMLSelectElement | null;
   if (select) select.disabled = selectionLocked;
-  if (select && document.activeElement !== select) {
+  if (select && (document.activeElement !== select || select.value !== state.selectedInputDeviceId)) {
     const devices = state.inputDevices || [];
     select.innerHTML = "";
     const automatic = document.createElement("option");
@@ -829,7 +826,13 @@ function applyMicUi(state: UiState) {
     const actualLabel = dictationActive || state.micTesting ? "当前使用" : "当前将使用";
     let message = "自动选择会跟随 macOS 当前的系统默认麦克风。";
     let warning = false;
-    if (state.selectedInputDeviceId) {
+    if (state.openingInputDeviceName && (dictationActive || state.micTesting)) {
+      message = state.selectedInputDeviceName && state.selectedInputDeviceName !== state.openingInputDeviceName
+        ? `首选「${state.selectedInputDeviceName}」，正在尝试备用「${state.openingInputDeviceName}」…`
+        : `正在连接「${state.openingInputDeviceName}」…`;
+    } else if (!actualName && (dictationActive || state.micTesting)) {
+      message = state.inputSignal === "disconnected" ? "麦克风已断开，正在重新连接…" : "等待音频输入…";
+    } else if (state.selectedInputDeviceId) {
       const preferredName = state.selectedInputDeviceName || "首选麦克风";
       if (!state.selectedInputDeviceAvailable || state.usingInputDeviceFallback) {
         warning = true;
@@ -1922,6 +1925,9 @@ function openSettings() {
 }
 
 function closeSettings() {
+  if (currentState?.micTesting && !$("#settings-modal")?.classList.contains("hidden")) {
+    void stopMicTest();
+  }
   if (micDeviceRefreshTimer) {
     window.clearInterval(micDeviceRefreshTimer);
     micDeviceRefreshTimer = undefined;
@@ -2340,12 +2346,12 @@ async function startMicTest() {
         : "正在请求麦克风权限，请在系统弹窗中选择「允许」。",
       "warn",
     );
-    // Paint the permission explanation before the synchronous native capture
-    // call can display a blocking macOS TCC dialog.
+    // 在 macOS 弹出授权对话框之前显示权限说明。
     await waitForNextPaint();
   }
   try {
-    const state = await invoke<UiState>("start_mic_test");
+    const state = await invoke<UiState | null>("start_mic_test");
+    if (!state?.micTesting) return;
     onboardingMicVerified = true;
     onboardingMicNeedsManualRecovery = false;
     applyState(state);
@@ -3090,6 +3096,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   );
   ensureSegments();
   await listen<UiState>("jackvoice://state", (event) => applyState(event.payload));
+  await listen<string>("jackvoice://mic-error", (event) => showToast(event.payload, "error"));
   bindNav();
   bindHome();
   bindDict();

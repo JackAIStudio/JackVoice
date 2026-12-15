@@ -244,6 +244,9 @@ button {
 }
 
 .dictation-control-label {
+  max-width: 204px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-weight: 680;
   white-space: nowrap;
 }

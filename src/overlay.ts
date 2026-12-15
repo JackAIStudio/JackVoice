@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { inputSignalNotice, type InputSignal } from "./input-signal";
+import { inputSignalNotice, inputStatusLabel, type InputSignal } from "./input-signal";
 
 type UiState = {
   phase: string;
@@ -20,6 +20,8 @@ type UiState = {
   autoStopReason?: string;
   inputSignal?: InputSignal;
   usingInputDeviceFallback?: boolean;
+  openingInputDeviceName?: string;
+  selectedInputDeviceName?: string;
   activeInputDeviceName?: string;
 };
 
@@ -283,7 +285,7 @@ function renderPreview(state: UiState) {
   if (state.phase === "error" || state.phase === "starting") {
     const text = textEl();
     if (text) {
-      text.textContent = state.phase === "error" ? state.status : "等待音频输入…";
+      text.textContent = state.status || "等待音频输入…";
       text.title = text.textContent;
       text.classList.add("empty");
     }
@@ -301,29 +303,25 @@ function renderStatus(state: UiState) {
   const silenceText = silenceCountdownText(state);
   const inputNotice = inputSignalNotice(state.phase, state.inputSignal);
   capsule()?.classList.toggle("input-warning", inputNotice !== null);
-  status.title = state.inputSignal === "silent" && inputNotice
-    ? "检查麦克风连接或静音开关" : "";
   capsule()?.classList.toggle("silence-warn", silenceText !== null);
-  if (inputNotice) status.textContent = inputNotice;
-  else if (activeNotice) status.textContent = activeNotice;
-  else if (silenceText) status.textContent = silenceText;
-  else if (state.phase === "recording" && state.usingInputDeviceFallback && state.activeInputDeviceName) {
-    status.textContent = `录音中 · ${state.activeInputDeviceName}`;
+  const label = inputStatusLabel(state, silenceText);
+  const device = state.activeInputDeviceName;
+  const notice = activeNotice && !inputNotice && isLive(state) ? activeNotice : null;
+  // 设备变更时把实际来源留在第一行，完整原因可悬停查看。
+  if (notice && device && notice.includes(device)) {
+    status.textContent = state.usingInputDeviceFallback ? `已切换到备用 · ${device}` : notice;
+  } else if (notice) {
+    status.textContent = notice;
+  } else if (label) {
+    status.textContent = label;
+  } else if (state.phase === "finalizing") {
+    status.textContent = state.sessionPinned ? "正在收入待办…" : "正在整理文字…";
+  } else {
+    status.textContent = state.phase === "error" ? "听写未完成" : "待命";
   }
-  else if (state.sessionPinned) {
-    if (state.phase === "finalizing") status.textContent = "正在收入待办…";
-    else status.textContent = "正在听写 · 待办事项";
-  }
-  else if (state.phase === "starting") status.textContent = "正在启动麦克风";
-  else if (state.phase === "connecting") status.textContent = "连接中";
-  else if (state.phase === "recording") {
-    if (state.recognitionPhase === "connecting") status.textContent = "录音中 · 连接中";
-    else if (state.recognitionPhase === "streaming") status.textContent = "正在听写";
-    else status.textContent = "本地录音中";
-  }
-  else if (state.phase === "finalizing") status.textContent = "正在整理文字…";
-  else if (state.phase === "error") status.textContent = "听写未完成";
-  else status.textContent = "待命";
+  status.title = state.inputSignal === "silent" && inputNotice
+    ? `${label}，请检查麦克风连接或静音开关`
+    : notice ?? label ?? "";
 }
 
 /** 长时间无语音时的倒计时文案；没在提醒时返回 null。 */

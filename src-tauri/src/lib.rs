@@ -393,7 +393,7 @@ fn set_mute_system_audio_during_dictation(
 }
 
 #[tauri::command]
-fn list_input_devices(state: tauri::State<'_, AppState>) -> Result<UiState, String> {
+async fn list_input_devices(state: tauri::State<'_, AppState>) -> Result<UiState, String> {
     state.refresh_input_devices()
 }
 
@@ -406,13 +406,16 @@ fn set_input_device(
 }
 
 #[tauri::command]
-fn start_mic_test(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<UiState, String> {
-    state.start_mic_test(app)
+async fn start_mic_test(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<UiState>, String> {
+    state.start_mic_test(app).await
 }
 
 #[tauri::command]
-fn stop_mic_test(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<UiState, String> {
-    state.stop_mic_test(app)
+fn stop_mic_test(app: AppHandle, state: tauri::State<'_, AppState>) -> UiState {
+    state.stop_mic_test(&app)
 }
 
 #[tauri::command]

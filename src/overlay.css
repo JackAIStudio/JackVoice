@@ -320,8 +320,11 @@ body {
   display: none;
 }
 
-.capsule.error .text {
+.capsule:is(.starting, .error) .text {
   text-overflow: ellipsis;
+}
+
+.capsule.error .text {
   color: #f3f5f7;
 }
 

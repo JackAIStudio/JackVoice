@@ -4,10 +4,10 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, LazyLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -22,6 +22,9 @@ pub struct InputDeviceInfo {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+    /// 虚拟输入可以由用户或系统指定，但不在故障时盲选为备用。
+    #[serde(skip)]
+    pub is_virtual: bool,
 }
 
 /// The device the user wants JackVoice to prefer. An empty preference means
@@ -44,6 +47,11 @@ pub struct ActiveInputDevice {
 /// into visible notices instead of failing (or switching) silently.
 #[derive(Debug, Clone)]
 pub enum AudioNotice {
+    /// 仅表示尝试打开；收到音频后才能成为实际输入。
+    Opening {
+        device: ActiveInputDevice,
+        using_fallback: bool,
+    },
     /// Every successful capture reports its actual device. This is runtime
     /// state, not a request to overwrite the user's saved preference.
     CaptureStarted {
@@ -60,13 +68,19 @@ pub enum AudioNotice {
     },
 }
 
-type PcmSink = Arc<Mutex<Box<dyn FnMut(Vec<u8>) + Send>>>;
-type NoticeSink = Arc<Mutex<Box<dyn FnMut(AudioNotice) + Send>>>;
-
 enum ControlMsg {
     Stop,
-    StreamError,
+    Opened(u64),
+    Frame(u64, Vec<u8>),
+    StreamError(u64, String),
 }
+
+// 正常启动不接触输出设备。恢复优先于改用备用设备，每轮只试一次。
+const WAKE_OUTPUT_AFTER: Duration = Duration::from_millis(180);
+const NEXT_INPUT_AFTER: Duration = Duration::from_millis(1500);
+pub const INPUT_START_LIMIT: Duration = Duration::from_secs(5);
+const INPUT_QUEUE_SIZE: usize = 512;
+const INPUT_STALL: Duration = Duration::from_secs(4);
 
 /// How long to wait between reconnect attempts after the mic disappears mid-session.
 const RECONNECT_RETRY_WAIT: Duration = Duration::from_millis(500);
@@ -75,7 +89,7 @@ const RECONNECT_RETRY_WAIT: Duration = Duration::from_millis(500);
 pub struct AudioCapture(Arc<CaptureControl>);
 
 struct CaptureControl {
-    tx: Sender<ControlMsg>,
+    tx: SyncSender<ControlMsg>,
     stopped: AtomicBool,
 }
 
@@ -83,20 +97,22 @@ impl Drop for AudioCapture {
     fn drop(&mut self) {
         // 正常运行时用消息唤醒 recv；设备打开中用标记阻止迟到的重试和通知。
         self.0.stopped.store(true, Ordering::Release);
-        let _ = self.0.tx.send(ControlMsg::Stop);
+        let _ = self.0.tx.try_send(ControlMsg::Stop);
     }
 }
 
 impl AudioCapture {
     pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>, AudioError> {
-        let host = cpal::default_host();
-        let mut items = enumerate_input_devices(&host)?
+        #[cfg(target_os = "macos")]
+        let mut items = macos_device_ids::input_devices()
+            .map_err(AudioError::Message)?
             .into_iter()
-            .map(|candidate| InputDeviceInfo {
-                id: candidate.info.id,
-                name: candidate.info.name,
-                is_default: candidate.is_default,
-            })
+            .map(|(_, info)| info)
+            .collect::<Vec<_>>();
+        #[cfg(not(target_os = "macos"))]
+        let mut items = enumerate_input_devices(&cpal::default_host())?
+            .into_iter()
+            .map(|(_, info)| info)
             .collect::<Vec<_>>();
 
         // Keep default first for easier selection.
@@ -117,6 +133,7 @@ impl AudioCapture {
     /// 返回控制端后异步通知启动结果，设备线程独占 CPAL 的 Stream。
     pub fn start_with_device<F, N>(
         preferred_device: Option<InputDevicePreference>,
+        start_timeout: Duration,
         input_gain_db: f32,
         on_pcm: F,
         on_notice: N,
@@ -126,11 +143,8 @@ impl AudioCapture {
         F: FnMut(Vec<u8>) + Send + 'static,
         N: FnMut(AudioNotice) + Send + 'static,
     {
-        let (control_tx, control_rx) = mpsc::channel::<ControlMsg>();
+        let (control_tx, control_rx) = mpsc::sync_channel::<ControlMsg>(INPUT_QUEUE_SIZE);
         let preferred = preferred_device.filter(|device| !device.id.trim().is_empty());
-        let pcm_sink: PcmSink = Arc::new(Mutex::new(Box::new(on_pcm)));
-        let notice_sink: NoticeSink = Arc::new(Mutex::new(Box::new(on_notice)));
-
         // The stream error callback reports into the same channel used for Stop.
         let control = Arc::new(CaptureControl {
             tx: control_tx,
@@ -141,15 +155,20 @@ impl AudioCapture {
         thread::Builder::new()
             .name("jackvoice-audio".into())
             .spawn(move || {
-                audio_thread(
-                    preferred,
-                    input_gain_db,
-                    pcm_sink,
-                    notice_sink,
+                CaptureThread {
                     control,
-                    control_rx,
-                    ready,
-                );
+                    rx: control_rx,
+                    preferred,
+                    on_pcm: Box::new(on_pcm),
+                    on_notice: Box::new(on_notice),
+                    start_timeout,
+                    #[cfg(target_os = "macos")]
+                    wake_output: Some(Box::new(macos_output_wake::start)),
+                    #[cfg(not(target_os = "macos"))]
+                    wake_output: None,
+                    next_id: 0,
+                }
+                .run(input_gain_db, ready);
             })
             .map_err(|e| AudioError::Message(format!("无法创建录音线程：{e}")))?;
 
@@ -157,221 +176,417 @@ impl AudioCapture {
     }
 }
 
-/// Capture thread: start the stream, then keep it alive across device
-/// disconnects until asked to stop.
-fn audio_thread(
-    preferred: Option<InputDevicePreference>,
-    input_gain_db: f32,
-    pcm_sink: PcmSink,
-    notice_sink: NoticeSink,
+/// 同一轮的设备分别启动，阻塞的系统调用不会挡住下一个候选或停止请求。
+/// 只有协调线程持有会话回调。设备线程再晚返回也不能延长录音通道的寿命。
+struct CaptureThread {
     control: Arc<CaptureControl>,
-    control_rx: Receiver<ControlMsg>,
-    ready: impl FnOnce(Result<(), String>),
-) {
-    if control.stopped.load(Ordering::Acquire) {
-        return;
-    }
-    let host = cpal::default_host();
+    rx: Receiver<ControlMsg>,
+    preferred: Option<InputDevicePreference>,
+    on_pcm: Box<dyn FnMut(Vec<u8>) + Send>,
+    on_notice: Box<dyn FnMut(AudioNotice) + Send>,
+    start_timeout: Duration,
+    wake_output: Option<Box<dyn Fn() -> Option<Sender<()>> + Send>>,
+    next_id: u64,
+}
 
-    // First start: prefer the user's chosen device, otherwise the system default.
-    let (first_stream, mut resolved) = match start_first_available_stream(
-        &host,
-        preferred.as_ref(),
-        &pcm_sink,
-        &control,
-        input_gain_db,
-    ) {
-        Ok(started) => started,
-        Err(err) => {
-            ready(Err(err));
-            return;
-        }
-    };
-    // 迟到的启动结果直接销毁，不能继续录音或给新一轮发设备通知。
-    if control.stopped.load(Ordering::Acquire) {
-        return;
-    }
-    emit_notice(
-        &notice_sink,
-        AudioNotice::CaptureStarted {
-            actual: resolved.info.clone(),
-            using_fallback: resolved.using_fallback,
-        },
-    );
-    ready(Ok(()));
-    let mut stream: Option<Stream> = Some(first_stream);
+struct InputAttempt {
+    id: u64,
+    device: ActiveInputDevice,
+    using_fallback: bool,
+    // 最后一个发送端释放，设备线程即退出并在原线程销毁 CPAL Stream。
+    _keep_alive: Sender<()>,
+    expires: Instant,
+}
 
-    loop {
-        match control_rx.recv() {
-            Err(_) | Ok(ControlMsg::Stop) => break,
-            Ok(ControlMsg::StreamError) => {
-                // The active stream died (device unplugged, config change…).
-                stream = None;
-                if drain_stop(&control_rx) {
-                    break;
-                }
-
-                let previous = resolved.info.clone();
-                let mut rebuilt = try_rebuild_stream(
-                    &host,
-                    preferred.as_ref(),
-                    &pcm_sink,
-                    &control,
-                    input_gain_db,
-                );
-                if control.stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                if rebuilt.is_none() {
-                    // No usable mic right now; tell the UI, then keep retrying.
-                    emit_notice(
-                        &notice_sink,
-                        AudioNotice::DeviceLost {
-                            previous: previous.clone(),
-                        },
-                    );
-                }
-                while rebuilt.is_none() {
-                    match control_rx.recv_timeout(RECONNECT_RETRY_WAIT) {
-                        Err(RecvTimeoutError::Disconnected) | Ok(ControlMsg::Stop) => return,
-                        Ok(ControlMsg::StreamError) | Err(RecvTimeoutError::Timeout) => {}
+impl CaptureThread {
+    fn run(mut self, gain: f32, ready: impl FnOnce(Result<(), String>)) {
+        let host = cpal::default_host();
+        let mut ready = Some(ready);
+        let mut previous = None;
+        while !self.control.stopped.load(Ordering::Acquire) {
+            let tx = self.control.tx.clone();
+            let result = enumerate_input_devices(&host)
+                .map_err(|e| e.to_string())
+                .and_then(|devices| {
+                    self.start_input(devices, |device, id, opening| {
+                        open_input(device, id, opening, tx.clone(), gain)
+                    })
+                });
+            if self.control.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            let (input, first) = match result {
+                Ok(input) => input,
+                Err(error) => {
+                    if let Some(ready) = ready.take() {
+                        ready(Err(error));
+                        return;
                     }
-                    rebuilt = try_rebuild_stream(
-                        &host,
-                        preferred.as_ref(),
-                        &pcm_sink,
-                        &control,
-                        input_gain_db,
-                    );
+                    if matches!(
+                        self.rx.recv_timeout(RECONNECT_RETRY_WAIT),
+                        Ok(ControlMsg::Stop)
+                    ) {
+                        return;
+                    }
+                    continue;
                 }
-                let (new_stream, new_resolved) = rebuilt.unwrap();
-                if control.stopped.load(Ordering::Acquire) {
-                    return;
+            };
+            let actual = input.device.clone();
+            let using_fallback = input.using_fallback;
+            (self.on_notice)(match previous.take() {
+                Some(previous) => AudioNotice::DeviceChanged {
+                    previous,
+                    actual,
+                    using_fallback,
+                },
+                None => AudioNotice::CaptureStarted {
+                    actual,
+                    using_fallback,
+                },
+            });
+            (self.on_pcm)(first);
+            if let Some(ready) = ready.take() {
+                self.start_timeout = INPUT_START_LIMIT;
+                ready(Ok(()));
+            }
+            if !self.forward_input(input.id) {
+                return;
+            }
+            previous = Some(input.device.clone());
+            (self.on_notice)(AudioNotice::DeviceLost {
+                previous: input.device,
+            });
+        }
+    }
+
+    /// 优先给选中的设备单独启动的机会。如果驱动卡住，或报告成功却没数据，
+    /// 下一台也可以尝试。第一台送来 PCM 的设备独占本轮，静音帧一样有效。
+    fn start_input<T>(
+        &mut self,
+        devices: Vec<(T, InputDeviceInfo)>,
+        mut open: impl FnMut(T, u64, OpeningInput) -> Result<Sender<()>, String>,
+    ) -> Result<(InputAttempt, Vec<u8>), String> {
+        let candidates = ordered_input_candidates(devices, self.preferred.as_ref());
+        if candidates.is_empty() {
+            return Err("未检测到可用麦克风，请检查连接或手动选择。".into());
+        }
+        let mut candidates = candidates.into_iter().enumerate().peekable();
+        let mut pending = Vec::<InputAttempt>::new();
+        let mut last_error = String::new();
+        let mut next_attempt = Instant::now();
+        let deadline = next_attempt + self.start_timeout;
+        let mut wake_at = self
+            .wake_output
+            .as_ref()
+            .map(|_| next_attempt + WAKE_OUTPUT_AFTER);
+        let mut _wake_lease = None;
+        while !self.control.stopped.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("麦克风启动超时，请重试或切换麦克风。".into());
+            }
+            pending.retain(|input| {
+                if now < input.expires {
+                    return true;
                 }
-                emit_notice(
-                    &notice_sink,
-                    AudioNotice::DeviceChanged {
-                        previous,
-                        actual: new_resolved.info.clone(),
-                        using_fallback: new_resolved.using_fallback,
-                    },
-                );
-                stream = Some(new_stream);
-                resolved = new_resolved;
+                last_error = format!("{} 未返回音频，请重试或切换麦克风。", input.device.name);
+                false
+            });
+            if pending.is_empty() || now >= next_attempt {
+                if let Some((index, (device, info))) = candidates.next() {
+                    let Some(opening) = OpeningInput::claim(&info.id) else {
+                        last_error = format!("{} 仍在启动，请稍后重试。", info.name);
+                        continue;
+                    };
+                    self.next_id += 1;
+                    let using_fallback = index > 0
+                        || self
+                            .preferred
+                            .as_ref()
+                            .is_some_and(|pref| !preference_matches(pref, &info));
+                    let actual = ActiveInputDevice {
+                        id: info.id,
+                        name: info.name,
+                    };
+                    (self.on_notice)(AudioNotice::Opening {
+                        device: actual.clone(),
+                        using_fallback,
+                    });
+                    match open(device, self.next_id, opening) {
+                        Ok(keep_alive) => pending.push(InputAttempt {
+                            id: self.next_id,
+                            device: actual,
+                            using_fallback,
+                            _keep_alive: keep_alive,
+                            expires: deadline,
+                        }),
+                        Err(error) => {
+                            last_error = error;
+                            continue;
+                        }
+                    }
+                    next_attempt = Instant::now() + NEXT_INPUT_AFTER;
+                } else if pending.is_empty() {
+                    return Err(last_error);
+                }
+            }
+            // 仅在没有音频时唤醒输出。先消费已经入队的首帧或停止，避免误触发。
+            let expires = pending
+                .iter()
+                .map(|input| input.expires)
+                .min()
+                .unwrap_or(deadline);
+            let until = if candidates.peek().is_some() {
+                next_attempt.min(expires)
+            } else {
+                expires
+            };
+            let until = wake_at.map_or(until, |wake| wake.min(until));
+            match self
+                .rx
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                Ok(ControlMsg::Opened(id)) => {
+                    if let Some(input) = pending.iter_mut().find(|input| input.id == id) {
+                        input.expires = (Instant::now() + INPUT_START_LIMIT).min(deadline);
+                    }
+                }
+                Ok(ControlMsg::Frame(id, pcm)) => {
+                    if let Some(index) = pending.iter().position(|input| input.id == id) {
+                        return Ok((pending.swap_remove(index), pcm));
+                    }
+                }
+                Ok(ControlMsg::StreamError(id, error)) => {
+                    if let Some(index) = pending.iter().position(|input| input.id == id) {
+                        let failed = pending.swap_remove(index);
+                        last_error = format!("{}：{error}", failed.device.name);
+                        next_attempt = Instant::now();
+                    }
+                }
+                Ok(ControlMsg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if wake_at.is_some_and(|when| Instant::now() >= when)
+                        && !self.control.stopped.load(Ordering::Acquire)
+                    {
+                        wake_at = None;
+                        _wake_lease = self.wake_output.as_ref().and_then(|wake| wake());
+                    }
+                }
             }
         }
+        Err("已取消录音。".into())
     }
-    drop(stream);
+
+    /// 其他设备迟到的数据和错误都不能传给已选中的流。断流时按原首选重连。
+    fn forward_input(&mut self, current: u64) -> bool {
+        let mut last_frame = Instant::now();
+        loop {
+            let event = if self.control.stopped.load(Ordering::Acquire) {
+                // 只排空停止信号前的尾帧。队列满时 Stop 可能没入队，不能继续等新数据。
+                for message in self.rx.try_iter().take(INPUT_QUEUE_SIZE) {
+                    match message {
+                        ControlMsg::Frame(id, pcm) if id == current => (self.on_pcm)(pcm),
+                        ControlMsg::Stop => break,
+                        _ => {}
+                    }
+                }
+                return false;
+            } else {
+                self.rx
+                    .recv_timeout(INPUT_STALL.saturating_sub(last_frame.elapsed()))
+            };
+            match event {
+                Ok(ControlMsg::Frame(id, pcm)) if id == current => {
+                    last_frame = Instant::now();
+                    (self.on_pcm)(pcm);
+                }
+                Ok(ControlMsg::StreamError(id, _)) if id == current => return true,
+                Err(RecvTimeoutError::Timeout) => return true,
+                Ok(ControlMsg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
-/// Consume messages queued while tearing down a dead stream. Returns true if
-/// a Stop was among them.
-fn drain_stop(control_rx: &Receiver<ControlMsg>) -> bool {
-    let mut stop = false;
-    while let Ok(msg) = control_rx.try_recv() {
-        if matches!(msg, ControlMsg::Stop) {
-            stop = true;
+/// macOS 上，等待播放端的 Audio Tap 可同时卡住多台输入设备的 StartIO。
+/// 只有迟迟没有第一帧时才短暂向默认输出写零；不改音量、静音、设备或采样率。
+/// 输出的建立、释放也可能被 HAL 阻塞，不能放在协调线程或输入回调里执行。
+#[cfg(target_os = "macos")]
+mod macos_output_wake {
+    use super::*;
+
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+    struct WakeGuard;
+    impl Drop for WakeGuard {
+        fn drop(&mut self) {
+            IN_FLIGHT.store(false, Ordering::Release);
         }
     }
-    stop
+
+    pub(super) fn start() -> Option<Sender<()>> {
+        if IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let guard = WakeGuard;
+        let (lease, released) = mpsc::channel();
+        thread::Builder::new()
+            .name("jackvoice-audio-wake".into())
+            .spawn(move || {
+                let _guard = guard;
+                if let Err(error) = play_silence(&released) {
+                    eprintln!("[audio] 无声输出启动失败：{error}");
+                }
+            })
+            .ok()?;
+        Some(lease)
+    }
+
+    fn play_silence(released: &Receiver<()>) -> Result<(), String> {
+        let cancelled = || matches!(released.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        if cancelled() {
+            return Ok(());
+        }
+        let Some(output) = cpal::default_host().default_output_device() else {
+            return Ok(());
+        };
+        let config = output.default_output_config().map_err(|e| e.to_string())?;
+        let format = config.sample_format();
+        // 无符号采样的零点不在 0，不能直接清零。
+        if cancelled() || !(format.is_float() || format.is_int()) {
+            return Ok(());
+        }
+        let stream = output
+            .build_output_stream_raw(
+                &config.config(),
+                format,
+                |data, _| data.bytes_mut().fill(0),
+                |_| {},
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        if !cancelled() {
+            stream.play().map_err(|e| e.to_string())?;
+            // 麦克风首帧、失败或取消都会释放 lease；兜底也只输出 200ms。
+            let _ = released.recv_timeout(Duration::from_millis(200));
+        }
+        Ok(())
+    }
 }
 
-fn try_rebuild_stream(
-    host: &cpal::Host,
-    preferred: Option<&InputDevicePreference>,
-    pcm_sink: &PcmSink,
-    control: &CaptureControl,
-    input_gain_db: f32,
-) -> Option<(Stream, ResolvedInput)> {
-    start_first_available_stream(host, preferred, pcm_sink, control, input_gain_db).ok()
-}
-
-fn emit_notice(sink: &NoticeSink, notice: AudioNotice) {
-    let mut cb = sink.lock();
-    cb(notice);
+fn open_input(
+    device: Device,
+    id: u64,
+    opening: OpeningInput,
+    tx: SyncSender<ControlMsg>,
+    gain: f32,
+) -> Result<Sender<()>, String> {
+    let (lease, released) = mpsc::channel();
+    thread::Builder::new()
+        .name("jackvoice-input".into())
+        .spawn(move || {
+            let cancelled = || matches!(released.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            let result = (|| {
+                if cancelled() {
+                    return Ok(());
+                }
+                let supported = device
+                    .default_input_config()
+                    .map_err(|e| format!("读取麦克风配置失败：{e}"))?;
+                if cancelled() {
+                    return Ok(());
+                }
+                let stream = build_input_stream(&device, supported, id, tx.clone(), gain)?;
+                if cancelled() {
+                    return Ok(());
+                }
+                stream
+                    .play()
+                    .map_err(|error| format!("启动失败（{error}）"))?;
+                drop(opening);
+                let _ = tx.send(ControlMsg::Opened(id));
+                let _ = released.recv();
+                drop(stream);
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let _ = tx.send(ControlMsg::StreamError(id, error));
+            }
+        })
+        .map_err(|error| format!("无法创建麦克风线程：{error}"))?;
+    Ok(lease)
 }
 
 fn build_input_stream(
     device: &Device,
-    pcm_sink: PcmSink,
-    err_tx: Sender<ControlMsg>,
+    supported: cpal::SupportedStreamConfig,
+    id: u64,
+    tx: SyncSender<ControlMsg>,
     input_gain_db: f32,
 ) -> Result<Stream, String> {
-    let supported = device
-        .default_input_config()
-        .map_err(|e| format!("读取麦克风配置失败：{e}"))?;
-
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let channels = config.channels as usize;
-    let resample_state = Arc::new(Mutex::new(Resampler::new(
-        config.sample_rate.0,
-        16_000,
-        input_gain_db,
-    )));
+    let mut resampler = Resampler::new(config.sample_rate.0, 16_000, input_gain_db);
+    let err_tx = tx.clone();
+    // 实时回调不能因 UI 或上游队列阻塞。过载时在队列可写后通知协调线程重连。
+    let mut overloaded = false;
+    let mut forward = move |pcm: Vec<u8>| {
+        if overloaded {
+            if tx
+                .try_send(ControlMsg::StreamError(id, "麦克风输入缓冲区已满".into()))
+                .is_ok()
+            {
+                overloaded = false;
+            }
+        } else if !pcm.is_empty() {
+            overloaded = matches!(
+                tx.try_send(ControlMsg::Frame(id, pcm)),
+                Err(mpsc::TrySendError::Full(_))
+            );
+        }
+    };
     let err_fn = move |err: StreamError| {
         eprintln!("audio stream error: {err}");
-        let _ = err_tx.send(ControlMsg::StreamError);
+        let _ = err_tx.try_send(ControlMsg::StreamError(id, err.to_string()));
     };
 
     match sample_format {
-        SampleFormat::F32 => {
-            let sink = pcm_sink.clone();
-            let resampler = resample_state.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    let mono = downmix_f32(data, channels);
-                    let pcm = resampler.lock().push_f32(&mono);
-                    if !pcm.is_empty() {
-                        let mut cb = sink.lock();
-                        cb(pcm);
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::I16 => {
-            let sink = pcm_sink.clone();
-            let resampler = resample_state.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    let mono = downmix_i16(data, channels);
-                    let pcm = resampler.lock().push_i16(&mono);
-                    if !pcm.is_empty() {
-                        let mut cb = sink.lock();
-                        cb(pcm);
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::U16 => {
-            let sink = pcm_sink.clone();
-            let resampler = resample_state.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[u16], _| {
-                    let mono: Vec<i16> = data
-                        .chunks(channels)
-                        .map(|frame| {
-                            let sum: i32 = frame.iter().map(|s| (*s as i32) - 32768).sum();
-                            (sum / channels.max(1) as i32) as i16
-                        })
-                        .collect();
-                    let pcm = resampler.lock().push_i16(&mono);
-                    if !pcm.is_empty() {
-                        let mut cb = sink.lock();
-                        cb(pcm);
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
+        SampleFormat::F32 => device.build_input_stream(
+            &config,
+            move |data: &[f32], _| {
+                let mono = downmix_f32(data, channels);
+                forward(resampler.push_f32(&mono));
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => device.build_input_stream(
+            &config,
+            move |data: &[i16], _| {
+                let mono = downmix_i16(data, channels);
+                forward(resampler.push_i16(&mono));
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U16 => device.build_input_stream(
+            &config,
+            move |data: &[u16], _| {
+                let mono: Vec<i16> = data
+                    .chunks(channels)
+                    .map(|frame| {
+                        let sum: i32 = frame.iter().map(|s| (*s as i32) - 32768).sum();
+                        (sum / channels.max(1) as i32) as i16
+                    })
+                    .collect();
+                forward(resampler.push_i16(&mono));
+            },
+            err_fn,
+            None,
+        ),
         other => {
             return Err(format!("暂不支持的麦克风采样格式：{other:?}"));
         }
@@ -379,59 +594,16 @@ fn build_input_stream(
     .map_err(|e| format!("创建录音流失败：{e}"))
 }
 
-struct ResolvedInput {
-    device: Device,
-    info: ActiveInputDevice,
-    using_fallback: bool,
-}
-
-fn ordered_input_candidates(
-    host: &cpal::Host,
+/// 首选、系统默认、其余实体输入。设备离线时保留首选项，下一轮重新解析。
+fn ordered_input_candidates<T>(
+    mut devices: Vec<(T, InputDeviceInfo)>,
     preferred: Option<&InputDevicePreference>,
-) -> Result<Vec<ResolvedInput>, String> {
-    let mut candidates = enumerate_input_devices(host).map_err(|error| error.to_string())?;
-    let mut ordered = Vec::with_capacity(candidates.len());
-
-    if let Some(preferred) = preferred {
-        if let Some(index) = candidates
-            .iter()
-            .position(|candidate| preference_matches(preferred, &candidate.info))
-        {
-            let candidate = candidates.remove(index);
-            ordered.push(ResolvedInput {
-                device: candidate.device,
-                info: candidate.info,
-                using_fallback: false,
-            });
-        }
-    }
-
-    if let Some(default_index) = candidates.iter().position(|candidate| candidate.is_default) {
-        let candidate = candidates.remove(default_index);
-        ordered.push(ResolvedInput {
-            device: candidate.device,
-            info: candidate.info,
-            using_fallback: preferred.is_some(),
-        });
-    }
-    ordered.extend(candidates.into_iter().map(|candidate| ResolvedInput {
-        device: candidate.device,
-        info: candidate.info,
-        using_fallback: preferred.is_some(),
-    }));
-
-    if ordered.is_empty() {
-        Err(if let Some(preferred) = preferred {
-            format!(
-                "麦克风「{}」不可用，且没有其他可用麦克风。请检查连接或系统麦克风权限。",
-                preferred_display_name(preferred)
-            )
-        } else {
-            "未检测到可用麦克风。请检查连接或系统麦克风权限。".into()
-        })
-    } else {
-        Ok(ordered)
-    }
+) -> Vec<(T, InputDeviceInfo)> {
+    let is_preferred =
+        |device: &InputDeviceInfo| preferred.is_some_and(|pref| preference_matches(pref, device));
+    devices.retain(|(_, info)| is_preferred(info) || info.is_default || !info.is_virtual);
+    devices.sort_by_key(|(_, info)| (!is_preferred(info), !info.is_default));
+    devices
 }
 
 /// CoreAudio 打开外接麦克风时可能阻塞数十秒。重试时跳过仍在打开的那台，
@@ -455,140 +627,66 @@ impl Drop for OpeningInput {
     }
 }
 
-fn start_first_available_stream(
+/// CPAL 的 input_devices() 会为每台设备创建 AudioUnit，任何一台卡住都会拖住
+/// 整个枚举。macOS 的 Host::devices 和下方的属性查询都按 HAL 设备顺序返回，
+/// 用原始序号对应 UID，并核对名称，防止热插拔期间列表错位。
+#[cfg(target_os = "macos")]
+fn enumerate_input_devices(
     host: &cpal::Host,
-    preferred: Option<&InputDevicePreference>,
-    pcm_sink: &PcmSink,
-    control: &CaptureControl,
-    input_gain_db: f32,
-) -> Result<(Stream, ResolvedInput), String> {
-    let candidates = ordered_input_candidates(host, preferred)?;
-    let mut failures = Vec::new();
-    for (index, mut candidate) in candidates.into_iter().enumerate() {
-        if control.stopped.load(Ordering::Acquire) {
-            break;
-        }
-        let Some(_opening) = OpeningInput::claim(&candidate.info.id) else {
-            failures.push(format!("{}：仍在启动", candidate.info.name));
-            continue;
-        };
-        candidate.using_fallback |= index > 0;
-        let stream = match build_input_stream(
-            &candidate.device,
-            pcm_sink.clone(),
-            control.tx.clone(),
-            input_gain_db,
-        ) {
-            Ok(stream) => stream,
-            Err(error) => {
-                failures.push(format!("{}：{error}", candidate.info.name));
-                continue;
-            }
-        };
-        if control.stopped.load(Ordering::Acquire) {
-            break;
-        }
-        if let Err(error) = stream.play() {
-            failures.push(format!("{}：启动失败（{error}）", candidate.info.name));
-            continue;
-        }
-        return Ok((stream, candidate));
-    }
-    Err(format!("所有可用麦克风均无法启动：{}", failures.join("；")))
+) -> Result<Vec<(Device, InputDeviceInfo)>, AudioError> {
+    let inputs = macos_device_ids::input_devices().map_err(AudioError::Message)?;
+    let devices = host
+        .devices()
+        .map_err(|error| AudioError::Message(format!("读取麦克风列表失败：{error}")))?
+        .collect::<Vec<_>>();
+    Ok(inputs
+        .into_iter()
+        .filter_map(|(index, info)| {
+            let device = devices.get(index)?;
+            (device.name().ok()? == info.name).then(|| (device.clone(), info))
+        })
+        .collect())
 }
 
-struct EnumeratedInput {
-    device: Device,
-    info: ActiveInputDevice,
-    is_default: bool,
-}
-
-fn enumerate_input_devices(host: &cpal::Host) -> Result<Vec<EnumeratedInput>, AudioError> {
+#[cfg(not(target_os = "macos"))]
+fn enumerate_input_devices(
+    host: &cpal::Host,
+) -> Result<Vec<(Device, InputDeviceInfo)>, AudioError> {
     let default_name = host
         .default_input_device()
-        .and_then(|device| device.name().ok())
-        .unwrap_or_default();
-    let mut platform_devices = platform_input_devices();
-    let default_platform_id = platform_devices
-        .iter()
-        .find(|device| device.is_default)
-        .map(|device| device.id.clone());
+        .and_then(|device| device.name().ok());
     let devices = host
         .input_devices()
         .map_err(|error| AudioError::Message(format!("读取麦克风列表失败：{error}")))?;
-    let mut enumerated = Vec::new();
-
-    for device in devices {
-        let name = device
-            .name()
-            .map_err(|error| AudioError::Message(format!("读取麦克风名称失败：{error}")))?;
-        let platform_index = if name == default_name {
-            default_platform_id
-                .as_deref()
-                .and_then(|default_id| {
-                    platform_devices
-                        .iter()
-                        .position(|item| item.name == name && item.id == default_id)
-                })
-                .or_else(|| platform_devices.iter().position(|item| item.name == name))
-        } else {
-            platform_devices.iter().position(|item| item.name == name)
-        };
-        let platform = platform_index.map(|index| platform_devices.remove(index));
-        let id = platform
-            .as_ref()
-            .map(|item| item.id.clone())
-            .unwrap_or_else(|| name.clone());
-        let is_default = default_platform_id
-            .as_deref()
-            .map(|default_id| default_id == id)
-            .unwrap_or_else(|| name == default_name);
-        enumerated.push(EnumeratedInput {
-            device,
-            info: ActiveInputDevice { id, name },
-            is_default,
-        });
-    }
-    Ok(enumerated)
+    Ok(devices
+        .filter_map(|device| {
+            let name = device.name().ok()?;
+            Some((
+                device,
+                InputDeviceInfo {
+                    id: name.clone(),
+                    is_default: Some(&name) == default_name.as_ref(),
+                    is_virtual: false,
+                    name,
+                },
+            ))
+        })
+        .collect())
 }
 
-fn preference_matches(preference: &InputDevicePreference, device: &ActiveInputDevice) -> bool {
+fn preference_matches(preference: &InputDevicePreference, device: &InputDeviceInfo) -> bool {
     device.id == preference.id
         || (!preference.id.starts_with("coreaudio:") && device.name == preference.id)
 }
 
-fn preferred_display_name(preference: &InputDevicePreference) -> &str {
-    if preference.name.trim().is_empty() {
-        &preference.id
-    } else {
-        &preference.name
-    }
-}
-
-#[derive(Debug)]
-struct PlatformInputDevice {
-    id: String,
-    name: String,
-    is_default: bool,
-}
-
-#[cfg(target_os = "macos")]
-fn platform_input_devices() -> Vec<PlatformInputDevice> {
-    macos_device_ids::input_devices().unwrap_or_default()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn platform_input_devices() -> Vec<PlatformInputDevice> {
-    Vec::new()
-}
-
 #[cfg(target_os = "macos")]
 mod macos_device_ids {
-    use super::PlatformInputDevice;
+    use super::InputDeviceInfo;
     use core_foundation::base::TCFType;
     use core_foundation::string::{CFString, CFStringRef};
     use objc2_core_audio::{
         kAudioDevicePropertyDeviceUID, kAudioDevicePropertyStreams,
+        kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeVirtual,
         kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices,
         kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
         kAudioObjectPropertyScopeInput, kAudioObjectSystemObject, AudioObjectGetPropertyData,
@@ -598,7 +696,7 @@ mod macos_device_ids {
     use std::mem::{size_of, MaybeUninit};
     use std::ptr::{null, NonNull};
 
-    pub(super) fn input_devices() -> Result<Vec<PlatformInputDevice>, String> {
+    pub(super) fn input_devices() -> Result<Vec<(usize, InputDeviceInfo)>, String> {
         let devices_address = address(kAudioHardwarePropertyDevices);
         let device_ids = get_property_vec::<AudioObjectID>(
             kAudioObjectSystemObject as AudioObjectID,
@@ -611,21 +709,27 @@ mod macos_device_ids {
         .ok();
 
         let mut devices = Vec::new();
-        for object_id in device_ids {
+        for (index, object_id) in device_ids.into_iter().enumerate() {
             if !has_input_streams(object_id) {
                 continue;
             }
             let Ok(name) = string_property(object_id, kAudioObjectPropertyName) else {
                 continue;
             };
-            let Ok(uid) = string_property(object_id, kAudioDevicePropertyDeviceUID) else {
-                continue;
-            };
-            devices.push(PlatformInputDevice {
-                id: format!("coreaudio:{uid}"),
-                name,
-                is_default: default_id == Some(object_id),
-            });
+            let id = string_property(object_id, kAudioDevicePropertyDeviceUID)
+                .map(|uid| format!("coreaudio:{uid}"))
+                .unwrap_or_else(|_| name.clone());
+            let transport =
+                get_property::<u32>(object_id, &address(kAudioDevicePropertyTransportType)).ok();
+            devices.push((
+                index,
+                InputDeviceInfo {
+                    id,
+                    name,
+                    is_default: default_id == Some(object_id),
+                    is_virtual: transport == Some(kAudioDeviceTransportTypeVirtual),
+                },
+            ));
         }
         Ok(devices)
     }
@@ -662,7 +766,7 @@ mod macos_device_ids {
         if raw.is_null() {
             return Err("CoreAudio 设备属性为空。".into());
         }
-        let value = unsafe { CFString::wrap_under_get_rule(raw) };
+        let value = unsafe { CFString::wrap_under_create_rule(raw) };
         Ok(value.to_string())
     }
 
@@ -926,9 +1030,253 @@ pub fn pcm16_level(pcm: &[u8]) -> f32 {
 mod tests {
     use super::*;
 
+    fn input(id: &str, is_default: bool, is_virtual: bool) -> ((), InputDeviceInfo) {
+        (
+            (),
+            InputDeviceInfo {
+                id: id.into(),
+                name: id.into(),
+                is_default,
+                is_virtual,
+            },
+        )
+    }
+
+    fn preferred(id: &str) -> InputDevicePreference {
+        InputDevicePreference {
+            id: id.into(),
+            name: id.into(),
+        }
+    }
+
+    #[test]
+    fn auto_uses_default_and_never_accidentally_records_a_virtual_input() {
+        let devices = vec![
+            input("virtual", false, true),
+            input("wireless", false, false),
+            input("built-in", true, false),
+        ];
+        let order = |pref: Option<InputDevicePreference>| {
+            ordered_input_candidates(devices.clone(), pref.as_ref())
+                .into_iter()
+                .map(|(_, d)| d.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(None), ["built-in", "wireless"]);
+        assert_eq!(order(Some(preferred("wireless"))), ["wireless", "built-in"]);
+        assert_eq!(
+            order(Some(preferred("virtual"))),
+            ["virtual", "built-in", "wireless"]
+        );
+        assert_eq!(order(Some(preferred("offline"))), ["built-in", "wireless"]);
+        let system_virtual = vec![input("virtual", true, true)];
+        assert_eq!(ordered_input_candidates(system_virtual, None).len(), 1);
+    }
+
+    fn capture_thread() -> (CaptureThread, SyncSender<ControlMsg>) {
+        let (tx, rx) = mpsc::sync_channel(INPUT_QUEUE_SIZE);
+        let capture = CaptureThread {
+            control: Arc::new(CaptureControl {
+                tx: tx.clone(),
+                stopped: AtomicBool::new(false),
+            }),
+            rx,
+            preferred: None,
+            on_pcm: Box::new(|_| {}),
+            on_notice: Box::new(|_| {}),
+            start_timeout: INPUT_START_LIMIT,
+            wake_output: None,
+            next_id: 0,
+        };
+        (capture, tx)
+    }
+
+    #[test]
+    fn output_wake_can_recover_the_preferred_mic_before_any_fallback() {
+        let (mut capture, tx) = capture_thread();
+        let (lease, released) = mpsc::channel::<()>();
+        capture.wake_output = Some(Box::new(move || {
+            tx.send(ControlMsg::Frame(1, vec![5, 6])).unwrap();
+            Some(lease.clone())
+        }));
+        let devices = vec![
+            input("primary-recovery", false, false),
+            input("spare-recovery", true, false),
+        ];
+        capture.preferred = Some(preferred("primary-recovery"));
+        let (active, first) = capture
+            .start_input(devices, |_, id, _| {
+                assert_eq!(id, 1, "首选已恢复，不应再打开备用设备");
+                Ok(mpsc::channel().0)
+            })
+            .unwrap();
+        assert_eq!(active.device.id, "primary-recovery");
+        assert!(!active.using_fallback);
+        assert_eq!(first, [5, 6]);
+        drop(capture);
+        assert_eq!(released.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn stalled_attempt_wakes_only_once_and_stop_releases_the_output() {
+        let (mut capture, tx) = capture_thread();
+        let (lease, released) = mpsc::channel::<()>();
+        let (wake, woken) = mpsc::channel::<()>();
+        capture.wake_output = Some(Box::new(move || {
+            wake.send(()).unwrap();
+            Some(lease.clone())
+        }));
+        let worker = thread::spawn(move || {
+            capture.start_input(vec![input("waiting-for-writer", true, false)], |_, _, _| {
+                Ok(mpsc::channel().0)
+            })
+        });
+        woken.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            woken.recv_timeout(WAKE_OUTPUT_AFTER * 2),
+            Err(RecvTimeoutError::Timeout)
+        );
+        tx.send(ControlMsg::Stop).unwrap();
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(released.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn slow_input_falls_back_in_the_same_take_and_late_callbacks_are_isolated() {
+        let (mut capture, tx) = capture_thread();
+        capture.preferred = Some(preferred("slow"));
+        let (first_lease, released) = mpsc::channel();
+        let devices = vec![
+            input("backup-test", true, false),
+            input("slow", false, false),
+        ];
+        let start = Instant::now();
+        let (active, first) = capture
+            .start_input(devices, |_, id, _| {
+                if id == 1 {
+                    tx.send(ControlMsg::Opened(id)).unwrap();
+                    return Ok(first_lease.clone());
+                }
+                // 系统声称启动成功、但不回调的首选设备不能独占整轮。
+                assert!(start.elapsed() >= NEXT_INPUT_AFTER);
+                tx.send(ControlMsg::Frame(id, vec![0, 0])).unwrap();
+                Ok(mpsc::channel().0)
+            })
+            .unwrap();
+        drop(first_lease);
+        assert!(released
+            .try_recv()
+            .is_err_and(|e| e == mpsc::TryRecvError::Disconnected));
+        assert_eq!(active.device.name, "backup-test");
+        assert!(active.using_fallback);
+        assert_eq!(first, [0, 0]);
+        assert_eq!(capture.preferred.as_ref().unwrap().id, "slow");
+        let (pcm, received) = mpsc::channel();
+        capture.on_pcm = Box::new(move |data| pcm.send(data).unwrap());
+        tx.send(ControlMsg::Frame(1, vec![42])).unwrap();
+        tx.send(ControlMsg::StreamError(1, "late".into())).unwrap();
+        tx.send(ControlMsg::Frame(active.id, vec![8, 9])).unwrap();
+        tx.send(ControlMsg::Stop).unwrap();
+        assert!(!capture.forward_input(active.id));
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), [vec![8, 9]]);
+    }
+
+    #[test]
+    fn stop_drains_only_the_current_stream_before_the_stop_marker() {
+        let (mut capture, tx) = capture_thread();
+        let (pcm, received) = mpsc::channel();
+        capture.on_pcm = Box::new(move |data| pcm.send(data).unwrap());
+        tx.send(ControlMsg::Frame(1, vec![99])).unwrap();
+        tx.send(ControlMsg::Frame(2, vec![7])).unwrap();
+        drop(AudioCapture(capture.control.clone()));
+        tx.send(ControlMsg::Frame(2, vec![88])).unwrap();
+        assert!(!capture.forward_input(2));
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), [vec![7]]);
+    }
+
+    #[test]
+    fn reported_open_error_and_a_stuck_previous_take_both_skip_to_a_backup() {
+        for blocked in [true, false] {
+            let (mut capture, tx) = capture_thread();
+            let _previous = blocked.then(|| OpeningInput::claim("input-busy").unwrap());
+            let devices = vec![
+                input("input-busy", true, false),
+                input("other-input", false, false),
+            ];
+            let (active, _) = capture
+                .start_input(devices, |_, id, _| {
+                    if id == 1 && !blocked {
+                        tx.send(ControlMsg::StreamError(id, "device gone".into()))
+                            .unwrap();
+                    } else {
+                        tx.send(ControlMsg::Frame(id, vec![0, 0])).unwrap();
+                    }
+                    Ok(mpsc::channel().0)
+                })
+                .unwrap();
+            assert_eq!(active.device.name, "other-input");
+            assert!(active.using_fallback);
+        }
+    }
+
+    #[test]
+    fn first_silent_frame_is_preserved_and_does_not_open_another_device() {
+        let (mut capture, tx) = capture_thread();
+        capture.wake_output = Some(Box::new(|| panic!("正常启动或取消时不应触发输出")));
+        let devices = vec![
+            input("other-test", false, false),
+            input("primary-test", true, false),
+        ];
+        let (active, first) = capture
+            .start_input(devices, |_, id, _| {
+                assert_eq!(id, 1);
+                tx.send(ControlMsg::Frame(id, vec![0; 320])).unwrap();
+                Ok(mpsc::channel().0)
+            })
+            .unwrap();
+        assert_eq!(active.device.name, "primary-test");
+        assert!(!active.using_fallback);
+        assert_eq!(first, vec![0; 320]);
+    }
+
+    #[test]
+    fn stopped_attempt_does_not_launch_the_backup() {
+        let (mut capture, tx) = capture_thread();
+        capture.wake_output = Some(Box::new(|| panic!("正常启动或取消时不应触发输出")));
+        let devices = vec![
+            input("cancel-a", true, false),
+            input("cancel-b", false, false),
+        ];
+        assert!(capture
+            .start_input(devices, |_, id, _| {
+                assert_eq!(id, 1);
+                tx.send(ControlMsg::Stop).unwrap();
+                Ok(mpsc::channel().0)
+            })
+            .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "仅本机检查可见输入与 CPAL 的映射，不启动音频流"]
+    fn mac_device_list_matches_capture_candidates() {
+        let devices = AudioCapture::list_input_devices().unwrap();
+        let candidates = enumerate_input_devices(&cpal::default_host()).unwrap();
+        assert!(!devices.is_empty());
+        for info in devices {
+            eprintln!(
+                "{} default={} virtual={}",
+                info.name, info.is_default, info.is_virtual
+            );
+            assert!(candidates
+                .iter()
+                .any(|(_, d)| d.id == info.id && d.name == info.name));
+        }
+    }
+
     #[test]
     fn stop_is_observable_even_while_a_device_is_opening() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(INPUT_QUEUE_SIZE);
         let control = Arc::new(CaptureControl {
             tx,
             stopped: AtomicBool::new(false),
@@ -1020,7 +1368,9 @@ mod tests {
             id: "Wireless Mic".into(),
             name: "Wireless Mic".into(),
         };
-        let device = ActiveInputDevice {
+        let device = InputDeviceInfo {
+            is_default: false,
+            is_virtual: false,
             id: "coreaudio:stable-wireless-id".into(),
             name: "Wireless Mic".into(),
         };
@@ -1033,7 +1383,9 @@ mod tests {
             id: "coreaudio:original-id".into(),
             name: "Wireless Mic".into(),
         };
-        let replacement = ActiveInputDevice {
+        let replacement = InputDeviceInfo {
+            is_default: false,
+            is_virtual: false,
             id: "coreaudio:replacement-id".into(),
             name: "Wireless Mic".into(),
         };
