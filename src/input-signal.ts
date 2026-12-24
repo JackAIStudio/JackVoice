@@ -37,10 +37,12 @@ export function inputStatusLabel(state: InputStatus, countdown?: string | null):
   if (state.inputSignal === "disconnected") {
     return opening ? `重新连接 · ${opening}` : "麦克风已断开";
   }
+  const channel = state.recognitionPhase === "local" ? "本地"
+    : state.recognitionPhase === "streaming" ? "云端" : "";
   const status = warning ?? countdown ?? (
-    state.sessionPinned ? "听写到待办"
+    state.sessionPinned ? channel + "听写到待办"
       : state.phase === "connecting" || state.recognitionPhase === "connecting" ? "录音中 · 连接中"
-      : state.recognitionPhase === "streaming" ? "正在听写" : "本地录音中"
+      : channel ? channel + "听写" : "本地录音中"
   );
   const device = state.activeInputDeviceName?.trim();
   if (!device) return status;

@@ -4,7 +4,7 @@ use crate::credentials::{CredentialMode, CredentialSource};
 use crate::delivery::{self, DeliveryResult};
 use crate::history::{AudioRecorder, HistoryAppend, RecognitionContext, RecognitionPatch};
 use crate::input_signal::{InputActivity, InputSignal};
-use crate::local_asr::{Engine, LocalTake, Mode, Vocabulary};
+use crate::local_asr::{AutoReason, Engine, LocalTake, Mode, Plan, Route, Router, Vocabulary};
 use crate::output_mute::OutputMuteGuard;
 use crate::settings::{self, AppSettings};
 use parking_lot::Mutex;
@@ -292,6 +292,7 @@ struct RecordingSession {
     audio_rx: mpsc::Receiver<Vec<u8>>,
     control_rx: mpsc::Receiver<SessionControl>,
     settings: AppSettings,
+    plan: Plan,
     actual_input_device_id: String,
     _busy: TakeGuard,
 }
@@ -334,6 +335,7 @@ impl Drop for TakeGuard {
 
 pub struct AppState {
     pub local_engine: Engine,
+    router: Router,
     shared_data_dir: PathBuf,
     variant_data_dir: PathBuf,
     credential_mode: CredentialMode,
@@ -436,8 +438,9 @@ impl AppState {
         // only see that prompt when they reach the mic setup step or start a
         // mic test / dictation, not the moment the app opens. Devices are
         // populated lazily: onboarding mic step, settings, or mic test.
-        Ok(Self {
+        let state = Self {
             local_engine: Engine::new(&shared_data_dir),
+            router: Router::default(),
             shared_data_dir,
             variant_data_dir,
             credential_mode,
@@ -454,7 +457,39 @@ impl AppState {
             takes_in_flight: Arc::new(AtomicUsize::new(0)),
             glossary_sync_gate: tokio::sync::Mutex::new(()),
             session_epoch: AtomicU64::new(0),
-        })
+        };
+        state.refresh_auto_monitor();
+        Ok(state)
+    }
+
+    pub fn refresh_auto_monitor(&self) {
+        self.configure_auto_monitor(&self.settings.lock());
+    }
+
+    fn configure_auto_monitor(&self, settings: &AppSettings) {
+        self.router.configure(
+            settings.recognition_mode,
+            !settings.volc_api_key.trim().is_empty(),
+            self.local_engine.ready(),
+        );
+    }
+
+    fn recognition_plan(&self, settings: &AppSettings) -> Plan {
+        self.router.plan(
+            settings.recognition_mode,
+            !settings.volc_api_key.trim().is_empty(),
+            settings.recognition_mode != Mode::Cloud && self.local_engine.ready(),
+        )
+    }
+
+    fn prepare_take(&self, settings: &AppSettings) -> Plan {
+        let plan = self.recognition_plan(settings);
+        if plan.route == Route::Local {
+            self.local_engine.prewarm();
+        } else if plan.offloaded() && self.takes_in_flight.load(Ordering::Acquire) == 0 {
+            self.local_engine.release_idle();
+        }
+        plan
     }
 
     /// 是否有一轮听写正在进行（录音中，或刚停表还在后台整理文字）。
@@ -499,6 +534,7 @@ impl AppState {
         updated.recognition_mode = mode;
         self.save_settings(&updated)?;
         *settings = updated;
+        self.configure_auto_monitor(&settings);
         let mut ui = self.ui.lock();
         ui.recognition_mode = mode;
         if mode == Mode::Local {
@@ -828,6 +864,7 @@ impl AppState {
             let is_saved_key = self.settings.lock().volc_api_key.trim() == api_key;
             let mut ui = self.ui.lock();
             if is_saved_key {
+                self.router.cloud_outcome(false);
                 ui.volc_credential_status = VolcCredentialStatus::Failed;
             }
             ui.status = error.clone();
@@ -847,6 +884,8 @@ impl AppState {
         settings.volc_resource_id = resource_id;
         settings.volc_boosting_table_id = boosting_table_id.trim().to_string();
         self.save_settings(&settings)?;
+        self.router.cloud_outcome(true);
+        self.configure_auto_monitor(&settings);
         let mut ui = self.ui.lock();
         apply_settings_to_ui(&mut ui, &settings);
         ui.volc_credential_source = credential_source.as_str().into();
@@ -869,6 +908,7 @@ impl AppState {
         )?;
         settings.volc_api_key.clear();
         self.save_settings(&settings)?;
+        self.configure_auto_monitor(&settings);
         let mut ui = self.ui.lock();
         apply_settings_to_ui(&mut ui, &settings);
         ui.volc_credential_source = credential_source.as_str().into();
@@ -910,6 +950,7 @@ impl AppState {
             Ok(message) => {
                 let mut ui = self.ui.lock();
                 if testing_saved_key {
+                    self.router.cloud_outcome(true);
                     ui.volc_credential_status = VolcCredentialStatus::Verified;
                 }
                 ui.status = message.clone();
@@ -918,6 +959,7 @@ impl AppState {
             Err(message) => {
                 let mut ui = self.ui.lock();
                 if testing_saved_key {
+                    self.router.cloud_outcome(false);
                     ui.volc_credential_status = VolcCredentialStatus::Failed;
                 }
                 ui.status = message.clone();
@@ -1412,16 +1454,27 @@ impl AppState {
         if protected && settings.recognition_mode == Mode::Cloud {
             return Err("这条录音仅限本地转写，请先切换识别方式".into());
         }
-        let use_local = protected
-            || settings.recognition_mode == Mode::Local
-            || (settings.recognition_mode == Mode::Auto
-                && self.local_engine.ready()
-                && (settings.volc_api_key.trim().is_empty() || crate::local_asr::offline()));
-        if use_local && !self.local_engine.ready() {
+        // Protected recordings never consult the cloud, even under pressure.
+        let plan = if protected {
+            Plan {
+                route: Route::Local,
+                reason: None,
+            }
+        } else {
+            self.recognition_plan(&settings)
+        };
+        let use_local = plan.route == Route::Local;
+        if (use_local && !self.local_engine.ready())
+            || (plan.route == Route::RecordOnly && settings.recognition_mode == Mode::Local)
+        {
             return Err("请先下载离线模型".into());
         }
-        if !use_local && settings.volc_api_key.trim().is_empty() {
-            return Err("请配置豆包语音或下载离线模型".into());
+        if plan.route == Route::RecordOnly {
+            return Err(if plan.reason == Some(AutoReason::Offline) {
+                "网络不可用，联网后可重新转写".into()
+            } else {
+                "请配置豆包语音或下载离线模型".into()
+            });
         }
 
         {
@@ -1434,8 +1487,9 @@ impl AppState {
         let mut recognition = record.recognition.clone();
         if use_local {
             let context = recognition.get_or_insert_with(|| RecognitionContext {
-                local_only: true,
+                local_only: settings.recognition_mode == Mode::Local,
                 local_result: true,
+                auto_reason: plan.reason,
                 hotwords: Vec::new(),
                 semantic_punctuation_enabled: settings.semantic_punctuation_enabled,
                 semantic_smoothing_enabled: settings.semantic_smoothing_enabled,
@@ -1445,6 +1499,11 @@ impl AppState {
             });
             context.local_result = true;
             context.local_only |= settings.recognition_mode == Mode::Local;
+        }
+        if !protected {
+            if let Some(context) = &mut recognition {
+                context.auto_reason = plan.reason;
+            }
         }
         let started = crate::history::update_recognition(
             &self.shared_data_dir,
@@ -1520,6 +1579,9 @@ impl AppState {
             .map(|t| crate::hotwords::apply_replacements(&t, &replacement_rules))
             .map_err(|error| format_volc_connection_error(&error.to_string()))
         };
+        if !use_local {
+            self.router.cloud_outcome(result.is_ok());
+        }
         let outcome = match result {
             Ok(final_text) => {
                 let recognition_status = if final_text.trim().is_empty() {
@@ -1624,13 +1686,16 @@ impl AppState {
 
     async fn start(&self, app: AppHandle) -> Result<UiState, String> {
         let (stop_tx, mut stop_rx) = mpsc::channel::<SessionControl>(4);
-        let (session_id, settings) = {
+        let (session_id, settings, plan) = {
             let mut active = self.active.lock();
             if active.is_some() {
                 return Ok(self.snapshot());
             }
             self.monitor.lock().take();
             let settings = self.settings.lock().clone();
+            // Freeze the route before capture. An increase in load while speaking
+            // must never turn a take that started locally into a cloud upload.
+            let plan = self.prepare_take(&settings);
             // 只有成功占用麦克风的请求才能更新轮次，重复按键不能让当前会话失效。
             let mut ui = self.ui.lock();
             let id = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1650,20 +1715,7 @@ impl AppState {
             ui.using_input_device_fallback = false;
             ui.input_activity = InputActivity::default();
             ui.input_signal = InputSignal::Quiet;
-            ui.recognition_phase = if !settings
-                .recognition_mode
-                .cloud(!settings.volc_api_key.trim().is_empty())
-                && settings.recognition_mode.local(self.local_engine.ready())
-            {
-                self.local_engine.prewarm();
-                "local".into()
-            } else if settings.recognition_mode == Mode::Local
-                || settings.volc_api_key.trim().is_empty()
-            {
-                "unavailable".into()
-            } else {
-                "connecting".into()
-            };
+            ui.recognition_phase = plan.phase().into();
             ui.status = "等待音频输入…".into();
             ui.transcript.clear();
             ui.last_delivery_message.clear();
@@ -1673,7 +1725,7 @@ impl AppState {
             ui.silence_stop_at_ms = 0;
             ui.auto_stop_reason.clear();
             let _ = app.emit("jackvoice://state", ui.clone());
-            (id, settings)
+            (id, settings, plan)
         };
 
         // The recorder exists before CoreAudio starts. Once the first PCM frame
@@ -1785,8 +1837,10 @@ impl AppState {
                 format!("正在录音 · 正在连接{ASR_ENGINE_NAME}…")
             } else if ui.recognition_phase == "local" {
                 "正在录音 · 本地识别".into()
+            } else if plan.reason == Some(AutoReason::Offline) {
+                "正在本地录音 · 网络不可用".into()
             } else {
-                "正在本地录音 · 尚未配置实时识别".into()
+                "正在本地录音 · 实时识别不可用".into()
             };
             let _ = app.emit("jackvoice://state", ui.clone());
             (
@@ -1804,6 +1858,7 @@ impl AppState {
                 audio_rx,
                 control_rx: stop_rx,
                 settings: settings.clone(),
+                plan,
                 actual_input_device_id,
                 _busy: busy,
             },
@@ -2069,6 +2124,7 @@ fn set_silence_warning(app: &AppHandle, session_id: u64, stop_at_ms: u64) {
 
 fn mark_recognition_unavailable(app: &AppHandle, session_id: u64, message: &str) {
     if let Some(state) = app.try_state::<AppState>() {
+        state.router.cloud_outcome(false);
         let active = state.active.lock();
         let is_current = active
             .as_ref()
@@ -2094,6 +2150,7 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         mut audio_rx,
         mut control_rx,
         settings,
+        plan,
         actual_input_device_id,
         _busy,
     } = session;
@@ -2111,7 +2168,7 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         .unwrap_or_default();
     let local = app.try_state::<AppState>().and_then(|state| {
         let engine = state.local_engine.clone();
-        if !settings.recognition_mode.local(engine.ready()) {
+        if plan.route == Route::RecordOnly || !settings.recognition_mode.local(engine.ready()) {
             return None;
         }
         let file = recorder.open_reader().ok()?;
@@ -2132,22 +2189,12 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
             }
         }))
     });
-    let use_cloud = settings
-        .recognition_mode
-        .cloud(!settings.volc_api_key.trim().is_empty())
-        && !(local.is_some() && crate::local_asr::offline());
-    if !use_cloud
-        && local.is_some()
-        && !settings.volc_api_key.trim().is_empty()
-        && settings.recognition_mode == Mode::Auto
-    {
-        if let Some(state) = app.try_state::<AppState>() {
-            state.local_engine.prewarm();
-        }
-    }
-    let recognition_context = RecognitionContext {
+    let use_cloud = plan.route == Route::Cloud;
+    let mut recognition_context = RecognitionContext {
         local_only: settings.recognition_mode == Mode::Local,
-        local_result: false,
+        // Mark a local start before any error, cancellation or retry can occur.
+        local_result: plan.route == Route::Local,
+        auto_reason: plan.reason,
         hotwords: hotwords.clone(),
         semantic_punctuation_enabled: punctuation,
         semantic_smoothing_enabled: smoothing,
@@ -2162,12 +2209,16 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
     let recording_started = Instant::now();
     let last_speech_ms = Arc::new(AtomicU64::new(0));
     let last_server_ms = Arc::new(AtomicU64::new(0));
-    let mut recognition_error = if use_cloud {
-        None
-    } else if settings.recognition_mode == Mode::Local {
-        Some("离线模型不可用".to_owned())
-    } else {
-        Some("尚未配置豆包语音 API Key".to_owned())
+    let mut recognition_error = match plan.route {
+        Route::Cloud => None,
+        Route::Local if local.is_some() => None,
+        _ if plan.route == Route::Local || settings.recognition_mode == Mode::Local => {
+            Some("离线模型不可用".to_owned())
+        }
+        Route::RecordOnly if plan.reason == Some(AutoReason::Offline) => {
+            Some("网络不可用，录音已保留".to_owned())
+        }
+        _ => Some("尚未配置豆包语音 API Key".to_owned()),
     };
     let mut connect_future: Option<ConnectFuture> = if use_cloud {
         let config = VolcAsrConfig {
@@ -2255,14 +2306,18 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
     silence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut silence_warning_shown = false;
     let mut listening_local = false;
-    let mut waiting_to_warm = local.is_some() && use_cloud;
-    let warm_delay = tokio::time::sleep(Duration::from_secs(1));
-    tokio::pin!(warm_delay);
     let mut recent_voice_ms = 0;
 
     loop {
-        if !listening_local && recognition_error.is_some() {
+        if !listening_local && (!use_cloud || recognition_error.is_some()) {
             if let Some(local) = local.as_ref() {
+                if use_cloud {
+                    recognition_context.local_result = true;
+                    recognition_context.auto_reason = Some(AutoReason::CloudInterrupted);
+                    if let Some(state) = app.try_state::<AppState>() {
+                        state.router.cloud_outcome(false);
+                    }
+                }
                 local.listen();
                 listening_local = true;
                 if let Some(state) = app.try_state::<AppState>() {
@@ -2277,12 +2332,6 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
             }
         }
         tokio::select! {
-            _ = &mut warm_delay, if waiting_to_warm && connect_future.is_some() => {
-                waiting_to_warm = false;
-                if let Some(state) = app.try_state::<AppState>() {
-                    state.local_engine.prewarm();
-                }
-            }
             _ = &mut duration_limit => {
                 auto_stop = Some(AutoStop::DurationLimit);
                 if connect_future.is_some() && recognition_error.is_none() {
@@ -2659,7 +2708,11 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
             } else {
                 ASR_FINISH_TIMEOUT
             };
-            match finish_asr(tx, timeout).await {
+            let finished = finish_asr(tx, timeout).await;
+            if let Some(state) = app.try_state::<AppState>() {
+                state.router.cloud_outcome(finished.is_ok());
+            }
+            match finished {
                 Ok(text) => {
                     final_text = crate::hotwords::apply_replacements(&text, &replacement_rules);
                     recognition_error = None;
@@ -2668,7 +2721,10 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
             }
         }
         if let Some(local) = local {
-            if recognition_error.is_some() {
+            if recognition_context.local_result || recognition_error.is_some() {
+                if !recognition_context.local_result {
+                    recognition_context.auto_reason = Some(AutoReason::CloudInterrupted);
+                }
                 recognition_context.local_result = true;
                 // Never concatenate the cloud preview with the complete local decode.
                 // Each route returns here, before the single history/memo/paste gate.

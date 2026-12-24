@@ -2,10 +2,12 @@
 //! for a model, a network request or a decoder.
 mod assets;
 mod pipeline;
+mod routing;
 mod terms;
 
 pub use assets::ModelStatus;
 pub use pipeline::LocalTake;
+pub use routing::{AutoReason, Plan, Route, Router};
 pub use terms::Vocabulary;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -53,10 +55,10 @@ pub fn offline() -> bool {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     ];
-    routes.into_iter().all(|addr| {
+    !routes.into_iter().any(|addr| {
         SCNetworkReachability::from(addr)
             .reachability()
-            .is_ok_and(|flags| !flags.contains(ReachabilityFlags::REACHABLE))
+            .is_ok_and(|flags| flags.contains(ReachabilityFlags::REACHABLE))
     })
 }
 
@@ -141,6 +143,12 @@ impl Engine {
     }
     pub fn pause(&self) {
         self.0.transfer.cancel();
+    }
+    /// 让出显存时不排队等待，正在进行的推理不能被新一轮打断。
+    pub fn release_idle(&self) {
+        if let Ok(mut worker) = self.0.worker.try_lock() {
+            worker.take();
+        }
     }
     pub async fn shutdown(&self) {
         self.0.worker.lock().await.take();

@@ -313,8 +313,7 @@ function renderStatus(state: UiState) {
   } else if (notice) {
     status.textContent = notice;
   } else if (label) {
-    status.textContent = state.recognitionPhase === "local" && !inputNotice && !silenceText
-      ? "本地 · " + label : label;
+    status.textContent = label;
   } else if (state.phase === "finalizing") {
     status.textContent = state.sessionPinned ? "正在收入待办…" : "正在整理文字…";
   } else {

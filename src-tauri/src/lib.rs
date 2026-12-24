@@ -426,12 +426,16 @@ fn local_model_status(state: tauri::State<'_, AppState>) -> local_asr::ModelStat
 
 #[tauri::command]
 async fn download_local_model(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    state.local_engine.install().await
+    let result = state.local_engine.install().await;
+    state.refresh_auto_monitor();
+    result
 }
 
 #[tauri::command]
 async fn verify_local_model(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    state.local_engine.verify().await
+    let result = state.local_engine.verify().await;
+    state.refresh_auto_monitor();
+    result
 }
 
 #[tauri::command]

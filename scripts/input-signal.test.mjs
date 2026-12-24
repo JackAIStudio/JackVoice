@@ -20,8 +20,8 @@ const live = {
 test("启动与录音分别显示正在连接和实际收到数据的设备", () => {
   assert.equal(inputStatusLabel({ ...live, phase: "starting", selectedInputDeviceName: "" }), "正在启动麦克风");
   assert.equal(inputStatusLabel({ ...live, phase: "starting", selectedInputDeviceName: "", openingInputDeviceName: "USB" }), "正在连接 · USB");
-  assert.equal(inputStatusLabel(live), "正在听写 · DJI MIC MINI");
-  assert.equal(inputStatusLabel({ ...live, usingInputDeviceFallback: true }), "正在听写 · 备用 DJI MIC MINI");
+  assert.equal(inputStatusLabel(live), "云端听写 · DJI MIC MINI");
+  assert.equal(inputStatusLabel({ ...live, usingInputDeviceFallback: true }), "云端听写 · 备用 DJI MIC MINI");
   assert.equal(inputStatusLabel({ ...live, phase: "error", selectedInputDeviceName: "", openingInputDeviceName: "USB" }), "听写未完成 · USB");
 });
 
@@ -48,6 +48,15 @@ test("并行尝试备用设备时保留 DJI 首选，收到首帧才显示实际
   assert.equal(inputStatusLabel(retry), "首选 · DJI MIC MINI");
   assert.equal(inputStatusLabel({ ...retry, phase: "error" }), "听写未完成 · DJI MIC MINI");
   const connected = { ...retry, phase: "recording", openingInputDeviceName: "" };
-  assert.equal(inputStatusLabel({ ...connected, activeInputDeviceName: "DJI MIC MINI" }), "正在听写 · DJI MIC MINI");
-  assert.equal(inputStatusLabel({ ...connected, activeInputDeviceName: "MacBook Pro麦克风", usingInputDeviceFallback: true }), "正在听写 · 备用 MacBook Pro麦克风");
+  assert.equal(inputStatusLabel({ ...connected, activeInputDeviceName: "DJI MIC MINI" }), "云端听写 · DJI MIC MINI");
+  assert.equal(inputStatusLabel({ ...connected, activeInputDeviceName: "MacBook Pro麦克风", usingInputDeviceFallback: true }), "云端听写 · 备用 MacBook Pro麦克风");
+});
+
+test("本地、云端和接管时显示当前实际通道，不重复显示本地", () => {
+  const local = { ...live, recognitionPhase: "local" };
+  assert.equal(inputStatusLabel(local), "本地听写 · DJI MIC MINI");
+  assert.equal(inputStatusLabel({ ...local, sessionPinned: true }), "本地听写到待办 · DJI MIC MINI");
+  assert.equal(inputStatusLabel({ ...live, sessionPinned: true }), "云端听写到待办 · DJI MIC MINI");
+  assert.equal(inputStatusLabel({ ...local, inputSignal: "silent" }), "录音中 · 未检测到声音 · DJI MIC MINI");
+  assert.equal(inputStatusLabel(local, "无语音 · 8 秒后结束"), "无语音 · 8 秒后结束 · DJI MIC MINI");
 });

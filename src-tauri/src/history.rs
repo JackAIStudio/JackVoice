@@ -48,6 +48,8 @@ pub struct RecognitionContext {
     pub local_only: bool,
     #[serde(default)]
     pub local_result: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reason: Option<crate::local_asr::AutoReason>,
     #[serde(default)]
     pub hotwords: Vec<String>,
     pub semantic_punctuation_enabled: bool,
@@ -854,6 +856,26 @@ mod tests {
     }
 
     #[test]
+    fn auto_reason_is_optional_and_only_the_reason_is_persisted() {
+        use crate::local_asr::AutoReason;
+        let old = serde_json::json!({
+            "semanticPunctuationEnabled":true,"maxSentenceSilenceMs":0,"inputGainDb":0
+        });
+        let mut context: RecognitionContext = serde_json::from_value(old).unwrap();
+        assert!(context.auto_reason.is_none());
+        assert!(serde_json::to_value(&context)
+            .unwrap()
+            .get("autoReason")
+            .is_none());
+        context.auto_reason = Some(AutoReason::GpuBusy);
+        let mut saved = serde_json::to_value(context).unwrap();
+        assert_eq!(saved["autoReason"], "gpuBusy");
+        saved["autoReason"] = serde_json::json!("newerVersion");
+        let recovered: RecognitionContext = serde_json::from_value(saved).unwrap();
+        assert_eq!(recovered.auto_reason, Some(AutoReason::Unknown));
+    }
+
+    #[test]
     fn local_failure_and_interrupted_local_retry_never_join_the_cloud_queue() {
         for (local_only, local_result) in [(true, false), (false, true), (true, true)] {
             let dir = temp_dir();
@@ -870,6 +892,7 @@ mod tests {
                     recognition: Some(RecognitionContext {
                         local_only,
                         local_result,
+                        auto_reason: None,
                         hotwords: vec![],
                         semantic_punctuation_enabled: true,
                         semantic_smoothing_enabled: false,
