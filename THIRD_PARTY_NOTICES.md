@@ -17,6 +17,35 @@ JackVoice 通过 Cargo 和 npm 使用第三方开源组件。每个组件仍受�
 
 项目文档中出现的 macOS、Windows、火山引擎、豆包语音等名称属于各自权利人，仅用于说明兼容平台或用户可配置的服务，不表示合作或背书。
 
+## 本地识别
+
+Apple 芯片版本包含 [Qwen3ASR Swift](https://github.com/xocialize/qwen3-asr-mlx-swift)、MLX Swift、MLXLMCommon 以及 Swift Transformers 等组件。对应版本与声明见 `native/local-asr/Package.resolved` 和应用包内 `Contents/Resources/local-asr/SWIFT-NOTICES.txt`。
+
+可选模型由用户另行下载。[Confucius4-R2T2 MLX 8-bit](https://huggingface.co/mlx-community/Confucius4-R2T2-8bit) 受[网易有道模型使用许可协议](https://github.com/netease-youdao/Confucius4-R2T2/blob/master/MODEL_LICENSE_zh)约束。量化转换与原模型权利人无关，原权利人不对该转换背书、担保或承担责任。权重目录附带 LICENSE、MODEL_LICENSE_zh 和 NOTICE。另使用 [FluidInference 的 Silero VAD Core ML 转换](https://huggingface.co/FluidInference/silero-vad-coreml)。
+
+```text
+MIT License
+
+Copyright (c) 2020-present Silero Team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.```
+
 ## WebRTC Audio Processing 许可文本
 
 `webrtc-audio-processing`、`webrtc-audio-processing-sys` 和 `webrtc-audio-processing-config` 源码包随附以下 BSD-3-Clause 文本：

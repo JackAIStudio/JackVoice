@@ -466,9 +466,32 @@
                 </svg>
                 识别
               </h3>
+              <div class="set-row hidden" id="recognition-mode-row">
+                <div>
+                  <div class="set-title">识别方式</div>
+                  <div class="set-desc" id="recognition-mode-hint"></div>
+                </div>
+                <div class="asr-switch" role="group" aria-label="识别方式">
+                  <button type="button" data-asr-mode="auto">自动</button>
+                  <button type="button" data-asr-mode="local">仅本地</button>
+                  <button type="button" data-asr-mode="cloud">仅云端</button>
+                </div>
+              </div>
+              <div class="set-row hidden" id="offline-model-row">
+                <div>
+                  <div class="set-title">离线模型</div>
+                  <div class="set-desc">有道 R2T2 · 2.48 GB
+                    <a class="model-license" data-external-link href="https://github.com/netease-youdao/Confucius4-R2T2/blob/master/MODEL_LICENSE_zh">使用许可</a>
+                  </div>
+                </div>
+                <div class="model-actions">
+                  <span id="offline-model-status" class="set-desc" role="status"></span>
+                  <button id="offline-model-action" class="btn ghost small" type="button">下载</button>
+                </div>
+              </div>
               <input id="volc-resource-id" type="hidden" />
               <input id="volc-table-id" type="hidden" />
-              <div class="set-row credential-row">
+              <div class="set-row credential-row" id="cloud-credential-row">
                 <div>
                   <div class="set-title">豆包语音 API Key</div>
                   <div class="set-desc" id="volc-credential-hint">连接后即可开始听写。</div>
@@ -541,7 +564,7 @@
             <div class="about-block">
               <strong>JackVoice</strong> · <span id="app-build-version">v8.17.15 · build unknown</span><br />
               开源全局语音听写器：按快捷键说话，识别结果自动插入当前焦点或剪贴板。<br />
-              识别核心：火山引擎豆包流式语音识别模型 2.0（Seed-ASR 2.0，双向流式优化版 + 二遍识别），支持自定义词库。
+              支持豆包流式语音识别 2.0 与自定义词库。Apple 芯片 Mac 可选用有道 R2T2 本地识别。
               <br />源代码采用 Apache-2.0 许可证；语音会发送至用户自行配置的火山引擎服务。
             </div>
           </div>
@@ -613,7 +636,7 @@
           <!-- 3 · 数据与隐私 -->
           <section class="ob-pane" data-pane="3">
             <h2>数据与隐私 <span class="ob-requirement required">必需确认</span></h2>
-            <p>听写时，麦克风音频会通过加密连接实时发送至你自行配置的火山引擎账号进行识别。</p>
+            <p>使用云端识别时，音频将加密发送至你配置的豆包服务。仅本地模式下，听写音频不会上传识别服务。</p>
             <p>每次听写的本地录音都会永久保存在本机，不会自动到期或删除。你可以在听写详情中显示对应录音文件并自行管理。</p>
             <label class="privacy-confirm">
               <input id="ob-privacy-confirm" type="checkbox" />
@@ -625,7 +648,7 @@
           <!-- 4 · 识别服务 -->
           <section class="ob-pane" data-pane="4">
             <h2>连接语音服务 <span class="ob-requirement optional">可跳过</span></h2>
-            <p>JackVoice 使用你自己的豆包语音服务。没有 API Key 也可以先使用本地录音，只是不会生成识别文字。</p>
+            <p>可连接豆包语音，或跳过此步。支持离线识别的 Mac 可在设置中下载本地模型。</p>
             <div class="set-row ob-key-row">
               <div>
                 <div class="set-title">豆包语音 API Key</div>

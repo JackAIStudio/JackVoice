@@ -12,6 +12,8 @@ const VARIANT_SETTINGS_FILE: &str = "variant-settings.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub recognition_mode: crate::local_asr::Mode,
     /// 豆包流式录音识别所需的 API Key（请求头为 X-Api-Key）。
     #[serde(default)]
     pub volc_api_key: String,
@@ -60,6 +62,8 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SharedSettings {
+    #[serde(default)]
+    recognition_mode: crate::local_asr::Mode,
     /// 只用于读取旧版明文设置。序列化时永远不再写回磁盘。
     #[serde(default, skip_serializing)]
     volc_api_key: String,
@@ -90,6 +94,7 @@ struct SharedSettings {
 impl Default for SharedSettings {
     fn default() -> Self {
         Self {
+            recognition_mode: crate::local_asr::Mode::Auto,
             volc_api_key: String::new(),
             volc_resource_id: default_volc_resource_id(),
             volc_boosting_table_id: String::new(),
@@ -131,6 +136,7 @@ impl AppSettings {
         _existing_shared_settings: bool,
     ) -> Self {
         Self {
+            recognition_mode: shared.recognition_mode,
             volc_api_key: shared.volc_api_key,
             volc_resource_id: shared.volc_resource_id,
             volc_boosting_table_id: shared.volc_boosting_table_id,
@@ -151,6 +157,7 @@ impl AppSettings {
 
     fn shared(&self) -> SharedSettings {
         SharedSettings {
+            recognition_mode: self.recognition_mode,
             volc_api_key: self.volc_api_key.clone(),
             volc_resource_id: self.volc_resource_id.clone(),
             volc_boosting_table_id: self.volc_boosting_table_id.clone(),

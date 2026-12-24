@@ -2604,3 +2604,33 @@ input[type="range"]#gain-db {
 .undo-bar button:hover {
   opacity: 0.85;
 }
+
+.asr-switch {
+  display: inline-flex;
+  flex-shrink: 0;
+  padding: 3px;
+  border: 1px solid var(--border);
+  background: var(--card-soft);
+  border-radius: 10px;
+}
+.asr-switch button {
+  min-width: 60px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--text-2);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  transition: color .15s, background .15s;
+}
+.asr-switch button:hover:not(:disabled) { color: var(--text); }
+.asr-switch button[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
+}
+.asr-switch button:disabled { opacity: .5; }
+.model-actions { display: flex; align-items: center; gap: 12px; font-variant-numeric: tabular-nums; }
+.model-license { margin-left: 6px; color: inherit; text-decoration: none; }
+.model-license:hover { color: var(--text); text-decoration: underline; }

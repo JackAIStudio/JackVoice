@@ -43,6 +43,11 @@ pub struct AudioArtifact {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RecognitionContext {
+    /// Retain the capture-time privacy choice even if the user later enables cloud ASR.
+    #[serde(default)]
+    pub local_only: bool,
+    #[serde(default)]
+    pub local_result: bool,
     #[serde(default)]
     pub hotwords: Vec<String>,
     pub semantic_punctuation_enabled: bool,
@@ -67,7 +72,7 @@ pub struct HistoryRecord {
     pub audio: Option<AudioArtifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recognition: Option<RecognitionContext>,
-    /// completed / noSpeech / failed。旧记录默认视为已完成。
+    /// completed / noSpeech / failed / localFailed / retrying。旧记录默认视为已完成。
     #[serde(default = "default_recognition_status")]
     pub recognition_status: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -165,7 +170,15 @@ pub fn append(dir: &Path, entry: HistoryAppend<'_>) -> Result<(), String> {
     }
     let recognition_error = entry.recognition_error.unwrap_or_default();
     let recognition_status = if !recognition_error.is_empty() {
-        "failed"
+        if entry
+            .recognition
+            .as_ref()
+            .is_some_and(|c| c.local_only || c.local_result)
+        {
+            "localFailed"
+        } else {
+            "failed"
+        }
     } else if trimmed.is_empty() {
         "noSpeech"
     } else {
@@ -255,8 +268,19 @@ pub fn update_recognition(
         if let Some(recognition) = patch.recognition {
             record.recognition = Some(recognition);
         }
-        record.recognition_status = patch.recognition_status;
-        record.recognition_error = patch.recognition_error;
+        // Older versions don't know the local flags and only upload failed/retrying
+        // records with a nonempty error. Keep both legacy paths closed too.
+        let protected = local_record(record);
+        record.recognition_status = if protected && patch.recognition_status == "failed" {
+            "localFailed".into()
+        } else {
+            patch.recognition_status
+        };
+        record.recognition_error = if protected && record.recognition_status == "retrying" {
+            String::new()
+        } else {
+            patch.recognition_error
+        };
         let updated = record.clone();
         persist_records(dir, &records)?;
         Ok(updated)
@@ -280,8 +304,16 @@ pub fn pending_auto_retry_records(dir: &Path) -> Vec<HistoryRecord> {
     records
 }
 
+pub fn local_record(record: &HistoryRecord) -> bool {
+    record
+        .recognition
+        .as_ref()
+        .is_some_and(|c| c.local_only || c.local_result)
+}
+
 pub fn record_is_pending_auto_retry(record: &HistoryRecord) -> bool {
-    record_has_playable_audio(record)
+    !local_record(record)
+        && record_has_playable_audio(record)
         && matches!(record.recognition_status.as_str(), "failed" | "retrying")
         && is_auto_retryable_recognition_error(&record.recognition_error)
 }
@@ -449,6 +481,11 @@ impl AudioRecorder {
             committed: false,
             preserve_partial_on_drop: false,
         })
+    }
+
+    /// Independent offset, retained by the reader until the background job completes.
+    pub fn open_reader(&self) -> Result<File, String> {
+        File::open(&self.temp_path).map_err(|e| format!("无法打开本地识别录音：{e}"))
     }
 
     pub fn write_pcm(&mut self, pcm: &[u8]) -> Result<(), String> {
@@ -814,6 +851,55 @@ mod tests {
         assert!(updated.recognition_error.is_empty());
         assert_eq!(pending_auto_retry_records(&dir).len(), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_failure_and_interrupted_local_retry_never_join_the_cloud_queue() {
+        for (local_only, local_result) in [(true, false), (false, true), (true, true)] {
+            let dir = temp_dir();
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut rec = AudioRecorder::create(&dir, &id).unwrap();
+            rec.write_pcm(&[1, 0, 2, 0]).unwrap();
+            append(
+                &dir,
+                HistoryAppend {
+                    id: id.clone(),
+                    text: "",
+                    duration_ms: 1,
+                    audio: Some(rec.finish().unwrap()),
+                    recognition: Some(RecognitionContext {
+                        local_only,
+                        local_result,
+                        hotwords: vec![],
+                        semantic_punctuation_enabled: true,
+                        semantic_smoothing_enabled: false,
+                        max_sentence_silence_ms: 0,
+                        input_gain_db: 0.,
+                        input_device_id: String::new(),
+                    }),
+                    recording_error: None,
+                    recognition_error: Some("网络中断".into()),
+                },
+            )
+            .unwrap();
+            assert!(pending_auto_retry_records(&dir).is_empty());
+            update_recognition(
+                &dir,
+                &id,
+                RecognitionPatch {
+                    text: None,
+                    recognition: None,
+                    recognition_status: "retrying".into(),
+                    recognition_error: "网络中断".into(),
+                },
+            )
+            .unwrap();
+            assert!(pending_auto_retry_records(&dir).is_empty());
+            let retrying = record_by_id(&dir, &id).unwrap();
+            assert!(local_record(&retrying));
+            assert!(retrying.recognition_error.is_empty());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

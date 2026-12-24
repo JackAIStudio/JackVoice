@@ -3,7 +3,7 @@
 <plist version="1.0">
   <dict>
     <key>NSMicrophoneUsageDescription</key>
-    <string>JackVoice 需要麦克风权限来完成语音听写。录音会发送至你配置的云端识别服务，并按你选择的期限保存在本机。</string>
+    <string>JackVoice 需要麦克风权限来完成语音听写。录音保存在本机。使用云端识别时，音频将发送至你配置的识别服务。</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>JackVoice 需要辅助功能权限，才能在听写结束后自动粘贴文本。</string>
   </dict>

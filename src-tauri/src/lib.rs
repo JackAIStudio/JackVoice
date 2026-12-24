@@ -8,6 +8,7 @@ mod dock_reopen;
 mod history;
 mod hotwords;
 mod input_signal;
+mod local_asr;
 mod main_window;
 mod memos;
 mod memos_sync;
@@ -419,6 +420,37 @@ fn stop_mic_test(app: AppHandle, state: tauri::State<'_, AppState>) -> UiState {
 }
 
 #[tauri::command]
+fn local_model_status(state: tauri::State<'_, AppState>) -> local_asr::ModelStatus {
+    state.local_engine.status()
+}
+
+#[tauri::command]
+async fn download_local_model(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.local_engine.install().await
+}
+
+#[tauri::command]
+async fn verify_local_model(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.local_engine.verify().await
+}
+
+#[tauri::command]
+fn pause_local_download(state: tauri::State<'_, AppState>) {
+    state.local_engine.pause();
+}
+
+#[tauri::command]
+fn set_recognition_mode(
+    mode: local_asr::Mode,
+    state: tauri::State<'_, AppState>,
+    app: AppHandle,
+) -> Result<UiState, String> {
+    let ui = state.set_recognition_mode(mode)?;
+    let _ = app.emit("jackvoice://state", ui.clone());
+    Ok(ui)
+}
+
+#[tauri::command]
 async fn save_volc_settings(
     api_key: String,
     resource_id: String,
@@ -786,7 +818,12 @@ fn open_external_url(url: String, app: AppHandle) -> Result<(), String> {
     // launcher if untrusted text ever reaches the webview.
     const VOLC_API_KEY_CONSOLE: &str = "https://console.volcengine.com/speech/new/";
     const VOLC_HOTWORD_GUIDE: &str = "https://www.volcengine.com/docs/6561/155739?lang=zh";
-    if !matches!(url.as_str(), VOLC_API_KEY_CONSOLE | VOLC_HOTWORD_GUIDE) {
+    if !matches!(
+        url.as_str(),
+        VOLC_API_KEY_CONSOLE
+            | VOLC_HOTWORD_GUIDE
+            | "https://github.com/netease-youdao/Confucius4-R2T2/blob/master/MODEL_LICENSE_zh"
+    ) {
         return Err("该链接不在 JackVoice 的官方帮助链接列表中。".into());
     }
     app.opener()
@@ -986,6 +1023,11 @@ pub fn run() {
             set_input_device,
             start_mic_test,
             stop_mic_test,
+            local_model_status,
+            download_local_model,
+            pause_local_download,
+            verify_local_model,
+            set_recognition_mode,
             save_volc_settings,
             remove_volc_api_key,
             test_volc_connection,

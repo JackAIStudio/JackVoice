@@ -1,3 +1,4 @@
+import { buildLocalAsr } from "./build-local-asr.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir, platform } from "node:os";
@@ -267,6 +268,12 @@ if (build && !production && platform() === "darwin") {
   } else {
     console.log(`[JackVoice] 开发版签名：临时签名（${DEV_SIGNING_IDENTITY_ENV}=-）`);
   }
+}
+
+if (platform() === "darwin" && process.arch === "arm64") {
+  const identity = productionSigning?.identity ?? developmentSigning?.identity;
+  const native = buildLocalAsr({ identity, production });
+  args.push("--config", JSON.stringify(native));
 }
 
 const child = spawn(npmCommand, args, {

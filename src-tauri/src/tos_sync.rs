@@ -712,7 +712,7 @@ async fn sync_inner(dir: &Path) -> Result<SyncReport, String> {
             continue;
         }
         if merged.changed_local {
-            hotwords::save(dir, &merged.glossary.words)?;
+            hotwords::save_synced(dir, &merged.glossary.words)?;
             hotwords::save_replacements(dir, &merged.glossary.rules)?;
         }
 
@@ -783,7 +783,7 @@ async fn force_pull_inner(dir: &Path) -> Result<SyncSummary, String> {
         return Err("云端还没有 glossary.json。".into());
     };
     let snapshot = parse_cloud(&remote_value)?;
-    hotwords::save(dir, &snapshot.words)?;
+    hotwords::save_synced(dir, &snapshot.words)?;
     hotwords::save_replacements(dir, &snapshot.rules)?;
     let mut state = load_state(dir);
     state.base = Some(remote_value.clone());

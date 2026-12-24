@@ -46,3 +46,8 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# SwiftPM local speech helper
+/native/local-asr/.build/
+/native/local-asr/.swiftpm/
+/src-tauri/local-asr-bundle/

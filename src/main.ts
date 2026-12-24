@@ -13,7 +13,10 @@ type PermissionStatus = {
   accessibility: boolean;
 };
 
+type RecognitionMode = "auto" | "local" | "cloud";
+type ModelStatus = { supported: boolean; installed: boolean; downloading: boolean; bytes: number; total: number };
 type UiState = {
+  recognitionMode: RecognitionMode;
   phase: string;
   recognitionPhase: string;
   status: string;
@@ -127,6 +130,8 @@ type HistoryRecord = {
     sizeBytes: number;
   };
   recognition?: {
+    localOnly?: boolean;
+    localResult?: boolean;
     hotwords: string[];
     semanticPunctuationEnabled: boolean;
     semanticSmoothingEnabled: boolean;
@@ -134,7 +139,7 @@ type HistoryRecord = {
     inputGainDb: number;
     inputDeviceId: string;
   };
-  recognitionStatus?: "completed" | "noSpeech" | "failed" | "retrying";
+  recognitionStatus?: "completed" | "noSpeech" | "failed" | "localFailed" | "retrying";
   recognitionError?: string;
   recordingError?: string;
   audioMissing?: boolean;
@@ -332,6 +337,7 @@ function historyPreviewText(record: HistoryRecord) {
   if (record.text.trim()) return record.text;
   if (record.recognitionStatus === "retrying") return "正在根据本地录音重新转写…";
   if (record.recordingError) return "本地录音异常 · 文件可能不完整";
+  if (record.recognitionStatus === "localFailed") return "录音已保存 · 本地识别未完成";
   if (record.recognitionError) return "录音已保存 · 实时识别未完成";
   return "本次录音未生成文字";
 }
@@ -547,6 +553,7 @@ function renderDictationError(message: string) {
 function applyState(state: UiState) {
   const permissionsWereComplete = currentState?.onboardingCompleted === true;
   currentState = state;
+  renderRecognitionMode();
 
   const historyTextSize = ["compact", "standard", "large"].includes(state.historyTextSize)
     ? state.historyTextSize
@@ -736,7 +743,7 @@ function applyState(state: UiState) {
   const syncBtn = $("#hotwords-sync-volc") as HTMLButtonElement | null;
   if (syncBtn) {
     const canSync =
-      !!state.hasVolcApiKey && !!(state.volcBoostingTableId || "").trim();
+      state.recognitionMode !== "local" && !!state.hasVolcApiKey && !!(state.volcBoostingTableId || "").trim();
     syncBtn.classList.toggle("hidden", !canSync);
     syncBtn.disabled = !canSync;
     syncBtn.title = canSync
@@ -1279,6 +1286,9 @@ function renderHistoryDetail(record: HistoryRecord) {
     infoGrid.append(term, description);
   };
   addInfo("完成时间", date.toLocaleString("zh-CN"));
+  if (record.recognition?.localResult || record.recognition?.localOnly) {
+    addInfo("识别", record.recognition.localOnly ? "仅本地" : "本地 · 有道 R2T2");
+  }
   addInfo("文字", `${record.charCount} 字`);
   if (record.audio && !record.audioMissing) {
     addInfo(
@@ -1505,8 +1515,7 @@ function renderHotwords() {
   if (count) count.textContent = `${hotwords.length}/${hotwordLimit()} 热词`;
   const textarea = $("#hotwords-input") as HTMLTextAreaElement | null;
   if (textarea) {
-    textarea.placeholder =
-      "每行一个热词（识别用）。\n会自动去空格/标点，如 B roll → Broll。\n格式还原请到右侧「替换词」手动配置。";
+    textarea.placeholder = "每行一个热词，例如 Claude Code";
   }
   if (!grid) return;
   grid.innerHTML = "";
@@ -1539,11 +1548,7 @@ function renderHotwords() {
 }
 
 function normalizeHotwordForEngine(word: string): string {
-  const trimmed = word.trim();
-  // 火山热词：自动归一为识别形。
-  return Array.from(trimmed)
-    .filter((c) => /[\p{L}\p{N}]/u.test(c))
-    .join("");
+  return word.trim();
 }
 
 function parseHotwordInput(): string[] {
@@ -1911,7 +1916,91 @@ async function removeReplacement(from: string) {
 
 /* ---------------- 设置弹窗 ---------------- */
 
+let modelStatus: ModelStatus | null = null;
+let modelError = "";
+let pendingModelAction = false;
+let statusTimer: number | undefined;
+
+function renderRecognitionMode() {
+  if (!currentState || !modelStatus) return;
+  const { supported, installed, downloading, bytes, total } = modelStatus;
+  const mode = currentState.recognitionMode;
+  $("#recognition-mode-row")?.classList.toggle("hidden", !supported && mode !== "local");
+  $("#offline-model-row")?.classList.toggle("hidden", !supported);
+  $("#cloud-credential-row")?.classList.toggle("hidden", mode === "local");
+  for (const id of ["#semantic-smoothing", "#silence-ms"]) {
+    $(id)?.closest(".set-row")?.classList.toggle("hidden", mode === "local");
+  }
+  const hint = $("#recognition-mode-hint");
+  if (hint) {
+    hint.textContent = mode === "local"
+      ? installed ? "听写音频仅在本机处理" : "离线模型不可用，仅保存录音"
+      : mode === "cloud" ? "通过豆包识别，断网时保留录音"
+      : !installed ? "下载模型后可在断网时自动切换"
+      : currentState.hasVolcApiKey ? "优先豆包，连接异常时转为本地" : "未连接豆包，使用本地识别";
+  }
+  for (const el of document.querySelectorAll<HTMLButtonElement>("[data-asr-mode]")) {
+    el.setAttribute("aria-pressed", String(el.dataset.asrMode === mode));
+    el.disabled = (el.dataset.asrMode === "local" && !installed)
+      || !["idle", "error"].includes(currentState.phase);
+    el.title = el.disabled && el.dataset.asrMode === "local" && !installed ? "需先下载离线模型" : "";
+  }
+  const action = $("#offline-model-action") as HTMLButtonElement | null;
+  const status = $("#offline-model-status");
+  const verifying = downloading && bytes === total;
+  if (action) {
+    action.disabled = verifying || (pendingModelAction && !downloading);
+    action.textContent = downloading ? "暂停" : installed ? "验证" : bytes > 0 ? "继续下载" : "下载";
+  }
+  if (status) {
+    status.classList.toggle("warn", Boolean(modelError));
+    status.textContent = modelError || (verifying ? "正在校验" : downloading
+      ? Math.floor(100 * bytes / total) + "%" : pendingModelAction ? "正在准备" : installed
+      ? "已安装" : bytes > 0 ? "已暂停" : "");
+  }
+}
+
+async function checkModelStatus() {
+  if (statusTimer !== undefined) window.clearTimeout(statusTimer);
+  try {
+    modelStatus = await invoke<ModelStatus>("local_model_status");
+    renderRecognitionMode();
+    if (modelStatus.downloading || pendingModelAction) {
+      statusTimer = window.setTimeout(() => void checkModelStatus(), 600);
+    }
+  } catch (error) { console.error("offline model status", error); }
+}
+
+async function modelAction() {
+  if (!modelStatus) return;
+  modelError = "";
+  if (modelStatus.downloading) {
+    await invoke("pause_local_download");
+    return;
+  }
+  if (pendingModelAction) return;
+  const verify = modelStatus.installed;
+  if (!verify && !modelStatus.bytes && !window.confirm("下载约 2.48 GB 的离线模型并接受有道模型使用许可？")) return;
+  pendingModelAction = true;
+  renderRecognitionMode();
+  try {
+    const work = invoke(verify ? "verify_local_model" : "download_local_model");
+    void checkModelStatus();
+    await work;
+    showToast(verify ? "本地识别可用" : "离线模型已安装", "success");
+  } catch (error) {
+    if (!String(error).includes("已暂停")) {
+      modelError = verify ? "验证失败" : "下载中断";
+      showToast(String(error), "error");
+    }
+  } finally {
+    pendingModelAction = false;
+    await checkModelStatus();
+  }
+}
+
 function openSettings() {
+  void checkModelStatus();
   credentialEditorOpen = !currentState?.hasVolcApiKey;
   if (currentState) applyState(currentState);
   $("#settings-modal")?.classList.remove("hidden");
@@ -2181,7 +2270,7 @@ async function removeVolcApiKey() {
     applyState(state);
     setVolcConnectionStatus(
       "#volc-connection-status",
-      "API Key 已移除，请重新配置后再开始听写。",
+      "豆包语音 API Key 已移除。",
       "warn",
     );
   } catch (error) {
@@ -2469,7 +2558,12 @@ function renderOnboardingCompletion(state: UiState) {
   const title = $("#ob-complete-title");
   const copy = $("#ob-complete-copy");
   const detail = $("#ob-complete-detail");
-  if (state.volcCredentialStatus === "verified" && !state.volcCredentialWarning) {
+  if (modelStatus?.installed && state.recognitionMode !== "cloud" &&
+      (state.recognitionMode === "local" || !state.hasVolcApiKey)) {
+    if (title) title.textContent = "本地识别已就绪";
+    if (copy) copy.textContent = "现在可以离线听写。";
+    if (detail) detail.textContent = "听写音频与文字保存在本机。";
+  } else if (state.volcCredentialStatus === "verified" && !state.volcCredentialWarning) {
     if (title) title.textContent = "准备就绪";
     if (copy) copy.innerHTML = "现在按下 <kbd class=\"shortcut\">⌥ + Space</kbd> 开始语音输入；说完再按一次结束，文字会自动插入。";
     if (detail) detail.textContent = "麦克风、实时识别和自动插入均已配置。";
@@ -2478,7 +2572,7 @@ function renderOnboardingCompletion(state: UiState) {
     if (copy) copy.textContent = "你现在可以使用快捷键开始本地录音，录音会永久保存在本机。";
     if (detail) detail.textContent = state.hasVolcApiKey
       ? "API Key 已配置但尚未验证可用；验证通过后即可生成并自动插入识别文字。"
-      : "麦克风和辅助功能已配置；稍后连接 API Key 即可生成并自动插入识别文字。";
+      : "可在设置中连接豆包或下载离线模型。";
   }
 }
 
@@ -2730,6 +2824,16 @@ function bindNav() {
 }
 
 function bindSettingsModal() {
+  void checkModelStatus();
+  $("#offline-model-action")?.addEventListener("click", () => void modelAction());
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-asr-mode]")) {
+    button.addEventListener("click", async () => {
+      const mode = button.dataset.asrMode;
+      if (mode === currentState?.recognitionMode) return;
+      try { applyState(await invoke<UiState>("set_recognition_mode", { mode })); }
+      catch (error) { showToast(String(error), "error"); }
+    });
+  }
   $("#open-settings")?.addEventListener("click", openSettings);
   $("#close-settings")?.addEventListener("click", closeSettings);
   $("#settings-modal")?.addEventListener("click", (e) => {
@@ -3096,7 +3200,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   );
   ensureSegments();
   await listen<UiState>("jackvoice://state", (event) => applyState(event.payload));
-  await listen<string>("jackvoice://mic-error", (event) => showToast(event.payload, "error"));
+  await listen<string>("jackvoice://dock-error", (event) => showToast(event.payload, "error"));
   bindNav();
   bindHome();
   bindDict();

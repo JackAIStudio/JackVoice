@@ -278,8 +278,8 @@ async fn sleep_until_opt(deadline: Option<std::time::Instant>) {
 }
 
 pub struct RealtimeSession {
-    audio_tx: mpsc::Sender<Vec<u8>>,
-    finish_tx: Option<oneshot::Sender<()>>,
+    // None is the endpoint in this FIFO. Dropping the sender cancels the session.
+    audio_tx: mpsc::Sender<Option<Vec<u8>>>,
     result_rx: Option<oneshot::Receiver<Result<String, AsrError>>>,
 }
 
@@ -290,7 +290,7 @@ impl RealtimeSession {
         semantic_smoothing_enabled: bool,
         max_sentence_silence_ms: u32,
         hotwords: Vec<String>,
-        mut on_update: impl FnMut(TranscriptUpdate) + Send + 'static,
+        on_update: impl FnMut(TranscriptUpdate) + Send + 'static,
     ) -> Result<Self, AsrError> {
         let api_key = config.api_key.trim().to_string();
         if api_key.is_empty() {
@@ -408,66 +408,54 @@ impl RealtimeSession {
         .await
         .map_err(|_| AsrError::Message("火山引擎实时识别连接超时。".into()))??;
 
-        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (finish_tx, mut finish_rx) = oneshot::channel::<()>();
-        let (finish_audio_tx, finish_audio_rx) = oneshot::channel::<()>();
-        let (result_tx, result_rx) = oneshot::channel::<Result<String, AsrError>>();
+        Ok(Self::from_transport(write, read, on_update))
+    }
 
-        // Writer task: stream audio, then send the final (negative) packet and
-        // notify the reader that endpointing was requested.
+    fn from_transport<S>(
+        mut write: futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+        mut read: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
+        mut on_update: impl FnMut(TranscriptUpdate) + Send + 'static,
+    ) -> Self
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        let (audio_tx, mut audio_rx) = mpsc::channel::<Option<Vec<u8>>>(64);
+        let (mut finish_audio_tx, finish_audio_rx) = oneshot::channel::<()>();
+        let (mut result_tx, result_rx) = oneshot::channel::<Result<String, AsrError>>();
+
+        // Send the endpoint after all queued PCM. Stop uploading immediately if
+        // the reader or its caller has abandoned this route.
         tokio::spawn(async move {
-            let mut finished = false;
-            let mut finish_audio_tx = Some(finish_audio_tx);
             loop {
-                tokio::select! {
+                let next = tokio::select! {
                     biased;
-                    _ = &mut finish_rx, if !finished => {
-                        finished = true;
-                        // 火山协议以“负包”表示音频结束，payload 为空。
-                        let final_packet = volc_frame(
-                            SAUC_MSG_AUDIO_ONLY_REQUEST,
-                            SAUC_FLAG_FINAL_PACKET,
-                            SAUC_SERIALIZATION_RAW,
-                            &[],
-                        );
-                        let _ = write.send(Message::Binary(final_packet.into())).await;
-                        if let Some(tx) = finish_audio_tx.take() {
-                            let _ = tx.send(());
-                        }
-                    }
-                    maybe_audio = audio_rx.recv(), if !finished => {
-                        match maybe_audio {
-                            Some(bytes) => {
-                                let frame = volc_frame(
-                                    SAUC_MSG_AUDIO_ONLY_REQUEST,
-                                    SAUC_FLAG_NO_SEQUENCE,
-                                    SAUC_SERIALIZATION_RAW,
-                                    &bytes,
-                                );
-                                if write.send(Message::Binary(frame.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            None => {
-                                // Capture side dropped without explicit finish.
-                                finished = true;
-                                let final_packet = volc_frame(
-                                    SAUC_MSG_AUDIO_ONLY_REQUEST,
-                                    SAUC_FLAG_FINAL_PACKET,
-                                    SAUC_SERIALIZATION_RAW,
-                                    &[],
-                                );
-                                let _ = write.send(Message::Binary(final_packet.into())).await;
-                                if let Some(tx) = finish_audio_tx.take() {
-                                    let _ = tx.send(());
-                                }
-                            }
-                        }
-                    }
+                    _ = finish_audio_tx.closed() => return,
+                    next = audio_rx.recv() => next,
+                };
+                let Some(packet) = next else {
+                    return;
+                };
+                let flags = if packet.is_none() {
+                    SAUC_FLAG_FINAL_PACKET
+                } else {
+                    SAUC_FLAG_NO_SEQUENCE
+                };
+                let frame = volc_frame(
+                    SAUC_MSG_AUDIO_ONLY_REQUEST,
+                    flags,
+                    SAUC_SERIALIZATION_RAW,
+                    packet.as_deref().unwrap_or_default(),
+                );
+                let sent = tokio::select! {
+                    _ = finish_audio_tx.closed() => return,
+                    result = tokio::time::timeout(Duration::from_secs(5), write.send(Message::Binary(frame.into()))) => result,
+                };
+                if !matches!(sent, Ok(Ok(()))) {
+                    return;
                 }
-
-                if finished {
-                    break;
+                if packet.is_none() {
+                    let _ = finish_audio_tx.send(());
+                    return;
                 }
             }
         });
@@ -487,6 +475,14 @@ impl RealtimeSession {
 
             'reader_loop: loop {
                 tokio::select! {
+                    biased;
+                    _=result_tx.closed()=>return,
+                    sent=async{finish_audio_rx.as_mut().expect("guarded endpoint").await},if finish_audio_rx.is_some()=>{
+                        if sent.is_err(){break 'reader_loop;}
+                        finish_signaled=true;
+                        force_deadline=Some(std::time::Instant::now()+Duration::from_secs(6));
+                        finish_audio_rx=None;
+                    }
                     msg = read.next() => {
                         let msg = match msg {
                             Some(Ok(m)) => m,
@@ -590,26 +586,10 @@ impl RealtimeSession {
                         break 'reader_loop;
                     }
                     _ = sleep_until_opt(force_deadline), if force_deadline.is_some() => {
-                        // 兜底：负包后始终没有 definite 响应（如纯静音），
-                        // 以最后一次文本收尾，避免挂死等待连接关闭。
-                        terminal = Some(Ok(normalize::normalize(&last_text)));
+                        // A partial from before stop may be missing the entire tail.
                         break 'reader_loop;
                     }
-                    _ = async {
-                        if let Some(rx) = finish_audio_rx.as_mut() {
-                            let _ = rx.await;
-                        }
-                    }, if finish_audio_rx.is_some() => {
-                        finish_signaled = true;
-                        force_deadline =
-                            Some(std::time::Instant::now() + Duration::from_secs(6));
-                        finish_audio_rx = None;
-                    }
                 }
-            }
-
-            if terminal.is_none() {
-                terminal = Some(Ok(normalize::normalize(&last_text)));
             }
             let _ = result_tx.send(terminal.unwrap_or_else(|| {
                 Err(AsrError::Message(
@@ -618,24 +598,32 @@ impl RealtimeSession {
             }));
         });
 
-        Ok(Self {
+        Self {
             audio_tx,
-            finish_tx: Some(finish_tx),
             result_rx: Some(result_rx),
-        })
+        }
+    }
+
+    /// Called only before finish. Any terminal message here is premature.
+    pub async fn interrupted(&mut self) -> String {
+        match self.result_rx.as_mut().expect("live session").await {
+            Ok(Err(error)) => error.to_string(),
+            _ => "实时识别提前断开".into(),
+        }
     }
 
     pub async fn send_audio(&self, pcm: Vec<u8>) -> Result<(), AsrError> {
         self.audio_tx
-            .send(pcm)
+            .send(Some(pcm))
             .await
             .map_err(|_| AsrError::Message("识别会话已关闭，无法继续发送音频。".into()))
     }
 
     pub async fn finish(mut self) -> Result<String, AsrError> {
-        if let Some(tx) = self.finish_tx.take() {
-            let _ = tx.send(());
-        }
+        tokio::time::timeout(Duration::from_secs(5), self.audio_tx.send(None))
+            .await
+            .map_err(|_| AsrError::Message("发送结束标志超时".into()))?
+            .map_err(|_| AsrError::Message("识别会话在收尾前已断开".into()))?;
         drop(self.audio_tx);
 
         let rx = self
@@ -650,14 +638,8 @@ impl RealtimeSession {
         }
     }
 
-    pub async fn cancel(mut self) {
-        if let Some(tx) = self.finish_tx.take() {
-            let _ = tx.send(());
-        }
-        drop(self.audio_tx);
-        if let Some(rx) = self.result_rx.take() {
-            let _ = tokio::time::timeout(Duration::from_millis(300), rx).await;
-        }
+    pub async fn cancel(self) {
+        drop(self);
     }
 }
 
@@ -721,6 +703,71 @@ mod volc_protocol_tests {
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
         frame
+    }
+
+    async fn test_pair(
+        on_update: impl FnMut(TranscriptUpdate) + Send + 'static,
+    ) -> (
+        RealtimeSession,
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        let (a, b) = tokio::io::duplex(8192);
+        let (sink, stream) = WebSocketStream::from_raw_socket(a, Role::Client, None)
+            .await
+            .split();
+        (
+            RealtimeSession::from_transport(sink, stream, on_update),
+            WebSocketStream::from_raw_socket(b, Role::Server, None).await,
+        )
+    }
+
+    #[tokio::test]
+    async fn early_close_cannot_promote_a_partial_to_final() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (mut client, mut server) = test_pair(move |u| {
+            let _ = tx.send(u.text);
+        })
+        .await;
+        server
+            .send(Message::Binary(
+                server_response_frame(1, 1, br#"{"result":{"text":"partial"}}"#).into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap(), "partial");
+        server.close(None).await.unwrap();
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), client.interrupted())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_follows_all_frames_and_waits_for_a_final_response() {
+        let (client, mut server) = test_pair(|_| {}).await;
+        let run = tokio::spawn(async move {
+            for n in 0..40u8 {
+                client.send_audio(vec![n; 512]).await.unwrap();
+            }
+            client.finish().await
+        });
+        for n in 0..40u8 {
+            let packet = server.next().await.unwrap().unwrap().into_data();
+            assert_eq!(packet[1] & 15, SAUC_FLAG_NO_SEQUENCE);
+            assert_eq!(&packet[8..], &[n; 512]);
+        }
+        let end = server.next().await.unwrap().unwrap().into_data();
+        assert_eq!(end[1] & 15, SAUC_FLAG_FINAL_PACKET);
+        server
+            .send(Message::Binary(
+                server_response_frame(3, -1, br#"{"result":{"text":"complete"}}"#).into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(run.await.unwrap().unwrap(), "complete");
     }
 
     #[test]
