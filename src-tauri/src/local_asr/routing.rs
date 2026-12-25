@@ -15,6 +15,15 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const STALE: Duration = Duration::from_secs(3);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
+/// Remember the preference across forced modes. Older settings keep local-first routing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoPreference {
+    #[default]
+    Local,
+    Cloud,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Local,
@@ -27,6 +36,7 @@ pub enum Route {
 #[serde(rename_all = "camelCase")]
 pub enum AutoReason {
     LocalPreferred,
+    CloudPreferred,
     NoModel,
     NoKey,
     Offline,
@@ -165,9 +175,15 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn configure(&self, mode: Mode, has_key: bool, installed: bool) {
+    pub fn configure(
+        &self,
+        mode: Mode,
+        preference: AutoPreference,
+        has_key: bool,
+        installed: bool,
+    ) {
         let mut monitor = self.monitor.lock();
-        if mode == Mode::Auto && has_key && installed {
+        if mode == Mode::Auto && preference == AutoPreference::Local && has_key && installed {
             monitor.get_or_insert_with(Monitor::start);
         } else {
             monitor.take();
@@ -178,7 +194,13 @@ impl Router {
         *self.failed_at.lock() = (!success).then(Instant::now);
     }
 
-    pub fn plan(&self, mode: Mode, has_key: bool, installed: bool) -> Plan {
+    pub fn plan(
+        &self,
+        mode: Mode,
+        preference: AutoPreference,
+        has_key: bool,
+        installed: bool,
+    ) -> Plan {
         let pressure = self
             .monitor
             .lock()
@@ -190,6 +212,7 @@ impl Router {
             .is_some_and(|t| t.elapsed() < RETRY_AFTER);
         choose(
             mode,
+            preference,
             has_key,
             installed,
             pressure,
@@ -201,6 +224,7 @@ impl Router {
 
 fn choose(
     mode: Mode,
+    preference: AutoPreference,
     has_key: bool,
     installed: bool,
     pressure: Option<AutoReason>,
@@ -215,9 +239,12 @@ fn choose(
         Mode::Auto if !has_key => (if installed { Local } else { RecordOnly }, Some(NoKey)),
         Mode::Auto if installed && recent_failure => (Local, Some(RecentCloudFailure)),
         // Don't even query the network stack if we are going to stay on device.
-        Mode::Auto if installed && pressure.is_none() => (Local, Some(LocalPreferred)),
+        Mode::Auto if installed && preference == AutoPreference::Local && pressure.is_none() => {
+            (Local, Some(LocalPreferred))
+        }
         Mode::Auto if offline() => (if installed { Local } else { RecordOnly }, Some(Offline)),
         Mode::Auto if !installed => (Cloud, Some(NoModel)),
+        Mode::Auto if preference == AutoPreference::Cloud => (Cloud, Some(CloudPreferred)),
         Mode::Auto => match pressure {
             Some(reason @ (MemoryPressure | GpuBusy | CpuBusy)) => (Cloud, Some(reason)),
             _ => (Local, Some(LocalPreferred)),
@@ -306,20 +333,23 @@ mod tests {
 
     #[test]
     fn forced_modes_and_missing_keys_never_probe_or_change_channels() {
-        for busy in [None, Some(MemoryPressure), Some(GpuBusy), Some(CpuBusy)] {
-            for key in [false, true] {
-                for model in [false, true] {
-                    let never = || panic!("unnecessary reachability probe");
-                    let local = choose(Mode::Local, key, model, busy, false, never);
-                    assert_eq!(local.route, if model { Local } else { RecordOnly });
-                    assert_eq!(local.reason, None);
-                    let cloud = choose(Mode::Cloud, key, model, busy, true, never);
-                    assert_eq!(cloud.route, if key { Cloud } else { RecordOnly });
-                    assert_eq!(cloud.reason, None);
-                    if !key {
-                        let auto = choose(Mode::Auto, key, model, busy, false, never);
-                        assert_eq!(auto.route, if model { Local } else { RecordOnly });
-                        assert_eq!(auto.reason, Some(NoKey));
+        for preference in [AutoPreference::Local, AutoPreference::Cloud] {
+            for busy in [None, Some(MemoryPressure), Some(GpuBusy), Some(CpuBusy)] {
+                for key in [false, true] {
+                    for model in [false, true] {
+                        let never = || panic!("unnecessary reachability probe");
+                        let local = choose(Mode::Local, preference, key, model, busy, false, never);
+                        assert_eq!(local.route, if model { Local } else { RecordOnly });
+                        assert_eq!(local.reason, None);
+                        let cloud = choose(Mode::Cloud, preference, key, model, busy, true, never);
+                        assert_eq!(cloud.route, if key { Cloud } else { RecordOnly });
+                        assert_eq!(cloud.reason, None);
+                        if !key {
+                            let auto =
+                                choose(Mode::Auto, preference, key, model, busy, false, never);
+                            assert_eq!(auto.route, if model { Local } else { RecordOnly });
+                            assert_eq!(auto.reason, Some(NoKey));
+                        }
                     }
                 }
             }
@@ -328,7 +358,8 @@ mod tests {
 
     #[test]
     fn auto_prefers_local_but_can_offload_only_before_capture() {
-        let first = choose(Mode::Auto, true, true, None, false, || panic!());
+        let pref = AutoPreference::Local;
+        let first = choose(Mode::Auto, pref, true, true, None, false, || panic!());
         assert_eq!(
             first,
             Plan {
@@ -338,7 +369,7 @@ mod tests {
         );
         assert_eq!(first.phase(), "local");
         for reason in [GpuBusy, CpuBusy, MemoryPressure] {
-            let next = choose(Mode::Auto, true, true, Some(reason), false, || false);
+            let next = choose(Mode::Auto, pref, true, true, Some(reason), false, || false);
             assert_eq!(
                 next,
                 Plan {
@@ -348,7 +379,7 @@ mod tests {
             );
             assert_eq!(next.phase(), "connecting");
             assert!(next.offloaded());
-            let offline = choose(Mode::Auto, true, true, Some(reason), false, || true);
+            let offline = choose(Mode::Auto, pref, true, true, Some(reason), false, || true);
             assert_eq!(
                 offline,
                 Plan {
@@ -357,7 +388,15 @@ mod tests {
                 }
             );
             assert!(!offline.offloaded());
-            let bad = choose(Mode::Auto, true, true, Some(reason), true, || panic!());
+            let bad = choose(
+                Mode::Auto,
+                pref,
+                true,
+                true,
+                Some(reason),
+                true,
+                || panic!(),
+            );
             assert_eq!(
                 bad,
                 Plan {
@@ -370,25 +409,46 @@ mod tests {
     }
 
     #[test]
+    fn cloud_first_uses_doubao_even_when_idle_and_keeps_local_standby() {
+        let pref = AutoPreference::Cloud;
+        for busy in [None, Some(MemoryPressure), Some(GpuBusy), Some(CpuBusy)] {
+            let online = choose(Mode::Auto, pref, true, true, busy, false, || false);
+            assert_eq!(online.route, Cloud);
+            assert_eq!(online.reason, Some(CloudPreferred));
+            assert!(!online.offloaded());
+            assert_eq!(online.phase(), "connecting");
+
+            let offline = choose(Mode::Auto, pref, true, true, busy, false, || true);
+            assert_eq!(offline.route, Local);
+            assert_eq!(offline.reason, Some(Offline));
+            let cooldown = choose(Mode::Auto, pref, true, true, busy, true, || panic!());
+            assert_eq!(cooldown.route, Local);
+            assert_eq!(cooldown.reason, Some(RecentCloudFailure));
+        }
+    }
+
+    #[test]
     fn missing_model_and_network_preserve_the_recording() {
-        let no_net = choose(Mode::Auto, true, false, None, false, || true);
-        assert_eq!(
-            no_net,
-            Plan {
-                route: RecordOnly,
-                reason: Some(Offline)
-            }
-        );
-        assert_eq!(no_net.phase(), "unavailable");
-        let no_model = choose(Mode::Auto, true, false, None, true, || false);
-        assert_eq!(
-            no_model,
-            Plan {
-                route: Cloud,
-                reason: Some(NoModel)
-            }
-        );
-        assert!(!no_model.offloaded());
+        for preference in [AutoPreference::Local, AutoPreference::Cloud] {
+            let no_net = choose(Mode::Auto, preference, true, false, None, false, || true);
+            assert_eq!(
+                no_net,
+                Plan {
+                    route: RecordOnly,
+                    reason: Some(Offline)
+                }
+            );
+            assert_eq!(no_net.phase(), "unavailable");
+            let no_model = choose(Mode::Auto, preference, true, false, None, true, || false);
+            assert_eq!(
+                no_model,
+                Plan {
+                    route: Cloud,
+                    reason: Some(NoModel)
+                }
+            );
+            assert!(!no_model.offloaded());
+        }
     }
 
     #[test]
@@ -396,34 +456,42 @@ mod tests {
         let router = Router::default();
         router.cloud_outcome(false);
         assert_eq!(
-            router.plan(Mode::Auto, true, true).reason,
+            router
+                .plan(Mode::Auto, AutoPreference::Local, true, true)
+                .reason,
             Some(RecentCloudFailure)
         );
         router.cloud_outcome(true);
         assert!(router.failed_at.lock().is_none());
         *router.failed_at.lock() = Some(Instant::now() - RETRY_AFTER);
         assert_ne!(
-            router.plan(Mode::Auto, true, true).reason,
+            router
+                .plan(Mode::Auto, AutoPreference::Local, true, true)
+                .reason,
             Some(RecentCloudFailure)
         );
     }
 
     #[test]
-    fn monitoring_only_runs_with_two_configured_channels() {
+    fn monitoring_only_runs_with_two_configured_channels_and_local_preference() {
         let router = Router::default();
-        router.configure(Mode::Auto, true, false);
+        router.configure(Mode::Auto, AutoPreference::Local, true, false);
         assert!(router.monitor.lock().is_none());
-        router.configure(Mode::Auto, false, true);
+        router.configure(Mode::Auto, AutoPreference::Local, false, true);
         assert!(router.monitor.lock().is_none());
-        for forced in [Mode::Local, Mode::Cloud] {
-            router.configure(Mode::Auto, true, true);
+        for (mode, preference) in [
+            (Mode::Local, AutoPreference::Local),
+            (Mode::Cloud, AutoPreference::Local),
+            (Mode::Auto, AutoPreference::Cloud),
+        ] {
+            router.configure(Mode::Auto, AutoPreference::Local, true, true);
             let window = router.monitor.lock().as_ref().unwrap().window.clone();
-            router.configure(Mode::Auto, true, true);
+            router.configure(Mode::Auto, AutoPreference::Local, true, true);
             assert!(Arc::ptr_eq(
                 &window,
                 &router.monitor.lock().as_ref().unwrap().window
             ));
-            router.configure(forced, true, true);
+            router.configure(mode, preference, true, true);
             assert!(router.monitor.lock().is_none());
         }
     }

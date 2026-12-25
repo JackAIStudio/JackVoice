@@ -446,10 +446,11 @@ fn pause_local_download(state: tauri::State<'_, AppState>) {
 #[tauri::command]
 fn set_recognition_mode(
     mode: local_asr::Mode,
+    auto_preference: Option<local_asr::AutoPreference>,
     state: tauri::State<'_, AppState>,
     app: AppHandle,
 ) -> Result<UiState, String> {
-    let ui = state.set_recognition_mode(mode)?;
+    let ui = state.set_recognition_mode(mode, auto_preference)?;
     let _ = app.emit("jackvoice://state", ui.clone());
     Ok(ui)
 }

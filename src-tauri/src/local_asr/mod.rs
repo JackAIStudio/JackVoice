@@ -7,7 +7,7 @@ mod terms;
 
 pub use assets::ModelStatus;
 pub use pipeline::LocalTake;
-pub use routing::{AutoReason, Plan, Route, Router};
+pub use routing::{AutoPreference, AutoReason, Plan, Route, Router};
 pub use terms::Vocabulary;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};

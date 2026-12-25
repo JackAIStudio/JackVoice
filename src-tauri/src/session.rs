@@ -4,7 +4,9 @@ use crate::credentials::{CredentialMode, CredentialSource};
 use crate::delivery::{self, DeliveryResult};
 use crate::history::{AudioRecorder, HistoryAppend, RecognitionContext, RecognitionPatch};
 use crate::input_signal::{InputActivity, InputSignal};
-use crate::local_asr::{AutoReason, Engine, LocalTake, Mode, Plan, Route, Router, Vocabulary};
+use crate::local_asr::{
+    AutoPreference, AutoReason, Engine, LocalTake, Mode, Plan, Route, Router, Vocabulary,
+};
 use crate::output_mute::OutputMuteGuard;
 use crate::settings::{self, AppSettings};
 use parking_lot::Mutex;
@@ -136,6 +138,7 @@ pub struct SaveHotwordsResult {
 #[serde(rename_all = "camelCase")]
 pub struct UiState {
     pub recognition_mode: Mode,
+    pub auto_preference: AutoPreference,
     pub phase: String,
     /// idle / connecting / streaming / unavailable / error / finalizing。
     /// 录音生命周期由 `phase` 表达，识别状态绝不能反向控制本地录音。
@@ -215,6 +218,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             recognition_mode: Mode::Auto,
+            auto_preference: AutoPreference::default(),
             phase: "idle".into(),
             recognition_phase: "idle".into(),
             status: "准备就绪。按 Option+Space 开始听写。".into(),
@@ -469,6 +473,7 @@ impl AppState {
     fn configure_auto_monitor(&self, settings: &AppSettings) {
         self.router.configure(
             settings.recognition_mode,
+            settings.auto_preference,
             !settings.volc_api_key.trim().is_empty(),
             self.local_engine.ready(),
         );
@@ -477,6 +482,7 @@ impl AppState {
     fn recognition_plan(&self, settings: &AppSettings) -> Plan {
         self.router.plan(
             settings.recognition_mode,
+            settings.auto_preference,
             !settings.volc_api_key.trim().is_empty(),
             settings.recognition_mode != Mode::Cloud && self.local_engine.ready(),
         )
@@ -516,7 +522,11 @@ impl AppState {
         self.retry_gate.try_lock().is_ok() && !self.busy_with_a_take()
     }
 
-    pub fn set_recognition_mode(&self, mode: Mode) -> Result<UiState, String> {
+    pub fn set_recognition_mode(
+        &self,
+        mode: Mode,
+        auto_preference: Option<AutoPreference>,
+    ) -> Result<UiState, String> {
         // Serialize mode changes with upload decisions, including manual retries.
         let _retry = self
             .retry_gate
@@ -532,11 +542,15 @@ impl AppState {
         let mut settings = self.settings.lock();
         let mut updated = settings.clone();
         updated.recognition_mode = mode;
+        if let Some(preference) = auto_preference {
+            updated.auto_preference = preference;
+        }
         self.save_settings(&updated)?;
         *settings = updated;
         self.configure_auto_monitor(&settings);
         let mut ui = self.ui.lock();
         ui.recognition_mode = mode;
+        ui.auto_preference = settings.auto_preference;
         if mode == Mode::Local {
             self.local_engine.prewarm();
         }
@@ -1410,9 +1424,9 @@ impl AppState {
         Ok(result)
     }
 
-    async fn transcribe_history_record(
+    async fn transcribe_history_record<R: tauri::Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         record_id: &str,
         automatic: bool,
     ) -> Result<crate::history::HistoryRecord, String> {
@@ -1484,38 +1498,41 @@ impl AppState {
             }
         }
 
-        let mut recognition = record.recognition.clone();
-        if use_local {
-            let context = recognition.get_or_insert_with(|| RecognitionContext {
-                local_only: settings.recognition_mode == Mode::Local,
-                local_result: true,
-                auto_reason: plan.reason,
-                hotwords: Vec::new(),
+        let dictionary = crate::hotwords::load(&self.shared_data_dir);
+        let mut recognition = record
+            .recognition
+            .clone()
+            .unwrap_or_else(|| RecognitionContext {
+                local_only: false,
+                local_result: false,
+                auto_reason: None,
+                hotwords: crate::hotwords::recognition_words(&dictionary),
                 semantic_punctuation_enabled: settings.semantic_punctuation_enabled,
                 semantic_smoothing_enabled: settings.semantic_smoothing_enabled,
                 max_sentence_silence_ms: settings.max_sentence_silence_ms,
                 input_gain_db: settings.input_gain_db,
                 input_device_id: String::new(),
             });
-            context.local_result = true;
-            context.local_only |= settings.recognition_mode == Mode::Local;
-        }
+        recognition.local_result = use_local;
+        recognition.local_only |= settings.recognition_mode == Mode::Local;
         if !protected {
-            if let Some(context) = &mut recognition {
-                context.auto_reason = plan.reason;
-            }
+            recognition.auto_reason = plan.reason;
         }
-        let started = crate::history::update_recognition(
-            &self.shared_data_dir,
-            record_id,
-            RecognitionPatch {
-                text: None,
-                recognition: recognition.clone(),
-                recognition_status: "retrying".into(),
-                recognition_error: record.recognition_error.clone(),
-            },
-        );
-        if let Err(error) = started {
+        // Mark the selected path before decoding, including a later local takeover.
+        // An interrupted local retry must never rejoin the cloud queue.
+        let mark_retrying = |context: &RecognitionContext| {
+            crate::history::update_recognition(
+                &self.shared_data_dir,
+                record_id,
+                RecognitionPatch {
+                    text: None,
+                    recognition: Some(context.clone()),
+                    recognition_status: "retrying".into(),
+                    recognition_error: record.recognition_error.clone(),
+                },
+            )
+        };
+        if let Err(error) = mark_retrying(&recognition) {
             self.retrying_records.lock().remove(&record.id);
             return Err(error);
         }
@@ -1529,59 +1546,51 @@ impl AppState {
             }
         };
 
-        let dictionary = crate::hotwords::load(&self.shared_data_dir);
-        let hotwords = record
-            .recognition
-            .as_ref()
-            .map(|context| context.hotwords.clone())
-            .unwrap_or_else(|| crate::hotwords::recognition_words(&dictionary));
-        let punctuation = record
-            .recognition
-            .as_ref()
-            .map(|context| context.semantic_punctuation_enabled)
-            .unwrap_or(settings.semantic_punctuation_enabled);
-        let smoothing = record
-            .recognition
-            .as_ref()
-            .map(|context| context.semantic_smoothing_enabled)
-            .unwrap_or(settings.semantic_smoothing_enabled);
-        let silence = record
-            .recognition
-            .as_ref()
-            .map(|context| context.max_sentence_silence_ms)
-            .unwrap_or(settings.max_sentence_silence_ms);
+        let punctuation = recognition.semantic_punctuation_enabled;
         let replacement_rules = crate::hotwords::user_replacement_rules(&self.shared_data_dir);
-        let config = VolcAsrConfig {
-            api_key: settings.volc_api_key.clone(),
-            resource_id: settings.volc_resource_id.clone(),
-            boosting_table_id: settings.volc_boosting_table_id.clone(),
-        };
-
-        let result = if use_local {
+        let retry_local = || {
             let vocab = Vocabulary::new(
                 &self.shared_data_dir,
                 &dictionary,
                 &replacement_rules,
                 punctuation,
             );
-            self.local_engine.retry(vocab, &pcm, !automatic).await
+            self.local_engine.retry(vocab, &pcm, !automatic)
+        };
+        let result = if use_local {
+            retry_local().await
         } else {
-            crate::asr::transcribe_pcm(
+            let config = VolcAsrConfig {
+                api_key: settings.volc_api_key.clone(),
+                resource_id: settings.volc_resource_id.clone(),
+                boosting_table_id: settings.volc_boosting_table_id.clone(),
+            };
+            let cloud = crate::asr::transcribe_pcm(
                 config,
                 punctuation,
-                smoothing,
-                silence,
-                hotwords,
-                pcm,
+                recognition.semantic_smoothing_enabled,
+                recognition.max_sentence_silence_ms,
+                recognition.hotwords.clone(),
+                &pcm,
                 |_| {},
             )
-            .await
-            .map(|t| crate::hotwords::apply_replacements(&t, &replacement_rules))
-            .map_err(|error| format_volc_connection_error(&error.to_string()))
+            .await;
+            self.router.cloud_outcome(cloud.is_ok());
+            match cloud {
+                Ok(text) => Ok(crate::hotwords::apply_replacements(
+                    &text,
+                    &replacement_rules,
+                )),
+                Err(_) if settings.recognition_mode == Mode::Auto && self.local_engine.ready() => {
+                    recognition.take_over_locally();
+                    match mark_retrying(&recognition) {
+                        Ok(_) => retry_local().await,
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(format_volc_connection_error(&error.to_string())),
+            }
         };
-        if !use_local {
-            self.router.cloud_outcome(result.is_ok());
-        }
         let outcome = match result {
             Ok(final_text) => {
                 let recognition_status = if final_text.trim().is_empty() {
@@ -1594,7 +1603,7 @@ impl AppState {
                     record_id,
                     RecognitionPatch {
                         text: Some(final_text),
-                        recognition,
+                        recognition: Some(recognition),
                         recognition_status: recognition_status.into(),
                         recognition_error: String::new(),
                     },
@@ -1621,7 +1630,7 @@ impl AppState {
         match outcome {
             Ok(updated) => {
                 let mut ui = self.ui.lock();
-                if !use_local {
+                if !crate::history::local_record(&updated) {
                     ui.volc_credential_status = VolcCredentialStatus::Verified;
                 }
                 if ui.phase == "idle" && !updated.text.trim().is_empty() {
@@ -1637,9 +1646,9 @@ impl AppState {
         }
     }
 
-    fn finish_failed_retry(
+    fn finish_failed_retry<R: tauri::Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         record_id: &str,
         record: &crate::history::HistoryRecord,
         error: String,
@@ -2312,8 +2321,7 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         if !listening_local && (!use_cloud || recognition_error.is_some()) {
             if let Some(local) = local.as_ref() {
                 if use_cloud {
-                    recognition_context.local_result = true;
-                    recognition_context.auto_reason = Some(AutoReason::CloudInterrupted);
+                    recognition_context.take_over_locally();
                     if let Some(state) = app.try_state::<AppState>() {
                         state.router.cloud_outcome(false);
                     }
@@ -2723,9 +2731,8 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
         if let Some(local) = local {
             if recognition_context.local_result || recognition_error.is_some() {
                 if !recognition_context.local_result {
-                    recognition_context.auto_reason = Some(AutoReason::CloudInterrupted);
+                    recognition_context.take_over_locally();
                 }
-                recognition_context.local_result = true;
                 // Never concatenate the cloud preview with the complete local decode.
                 // Each route returns here, before the single history/memo/paste gate.
                 match local.finish().await {
@@ -3148,6 +3155,7 @@ fn report_finalize(app: &AppHandle, report: FinalizeReport) {
 
 fn apply_settings_to_ui(ui: &mut UiState, settings: &AppSettings) {
     ui.recognition_mode = settings.recognition_mode;
+    ui.auto_preference = settings.auto_preference;
     let previously_had_key = ui.has_volc_api_key;
     ui.has_volc_api_key = !settings.volc_api_key.trim().is_empty();
     if !ui.has_volc_api_key {
@@ -3508,6 +3516,101 @@ pub type SharedDelivery = DeliveryResult;
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires local ASR bundle, pinned model and PCM16 test fixture under JACKVOICE_QA_ROOT"]
+    async fn cloud_first_retry_falls_back_and_protects_the_recording() {
+        let root = PathBuf::from(std::env::var_os("JACKVOICE_QA_ROOT").unwrap());
+        assert!(root.join(".qa").is_file());
+        let dev = CredentialMode::Development;
+        crate::credentials::save_volc_api_key(dev, &root, "mock-key").unwrap();
+        let state = AppState::new(root.clone(), root.clone(), root.clone(), dev).unwrap();
+        assert!(state.local_engine.ready());
+        state
+            .set_recognition_mode(Mode::Auto, Some(AutoPreference::Cloud))
+            .unwrap();
+        // Invalid header values fail locally, before any WebSocket can be opened.
+        state.settings.lock().volc_api_key = "invalid\nheader".into();
+        assert_eq!(
+            state.recognition_plan(&state.settings.lock()).reason,
+            Some(AutoReason::CloudPreferred)
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut recorder = AudioRecorder::create(&root, &id).unwrap();
+        recorder
+            .write_pcm(&std::fs::read(root.join("test.raw")).unwrap())
+            .unwrap();
+        let audio = recorder.finish().unwrap();
+        crate::history::append(
+            &root,
+            HistoryAppend {
+                id: id.clone(),
+                text: "",
+                duration_ms: audio.duration_ms,
+                audio: Some(audio),
+                recognition: None,
+                recording_error: None,
+                recognition_error: Some("连接中断".into()),
+            },
+        )
+        .unwrap();
+        let app = tauri::test::mock_app();
+        let retry = || state.transcribe_history_record(app.handle(), &id, false);
+        let updated = retry().await.unwrap();
+        assert!(!updated.text.is_empty());
+        assert!(crate::history::local_record(&updated));
+        assert_eq!(
+            updated.recognition.unwrap().auto_reason,
+            Some(AutoReason::CloudInterrupted)
+        );
+        assert_eq!(
+            state.recognition_plan(&state.settings.lock()).reason,
+            Some(AutoReason::RecentCloudFailure)
+        );
+        state.router.cloud_outcome(true);
+        assert_eq!(retry().await.unwrap().text, updated.text);
+        assert_eq!(
+            state.recognition_plan(&state.settings.lock()).reason,
+            Some(AutoReason::CloudPreferred)
+        );
+        state.local_engine.shutdown().await;
+    }
+
+    #[test]
+    fn automatic_preference_survives_mode_changes_and_restart_but_is_locked_during_work() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dev = CredentialMode::Development;
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::credentials::save_volc_api_key(dev, &dir, "mock-key").unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"recognitionMode":"cloud"}"#).unwrap();
+        let load = || AppState::new(dir.clone(), dir.clone(), dir.clone(), dev).unwrap();
+        let state = load();
+        assert_eq!(state.snapshot().recognition_mode, Mode::Cloud);
+        assert_eq!(state.snapshot().auto_preference, AutoPreference::Local);
+        let ui = state
+            .set_recognition_mode(Mode::Auto, Some(AutoPreference::Cloud))
+            .unwrap();
+        let json = serde_json::to_value(ui).unwrap();
+        assert_eq!(json["recognitionMode"], "auto");
+        assert_eq!(json["autoPreference"], "cloud");
+        state.set_recognition_mode(Mode::Cloud, None).unwrap();
+        drop(state);
+
+        let state = load();
+        let ui = state.set_recognition_mode(Mode::Auto, None).unwrap();
+        assert_eq!(ui.auto_preference, AutoPreference::Cloud);
+        let change = || state.set_recognition_mode(Mode::Auto, Some(AutoPreference::Local));
+        let retry = state.retry_gate.try_lock().unwrap();
+        assert!(change().is_err());
+        drop(retry);
+        let busy = TakeGuard::new(&state.takes_in_flight);
+        assert!(change().is_err());
+        drop(busy);
+        assert_eq!(load().snapshot().auto_preference, AutoPreference::Cloud);
+        assert_eq!(change().unwrap().auto_preference, AutoPreference::Local);
+        assert_eq!(load().snapshot().auto_preference, AutoPreference::Local);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn session(
         id: u64,

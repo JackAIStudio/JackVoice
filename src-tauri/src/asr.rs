@@ -661,7 +661,7 @@ pub async fn transcribe_pcm(
     semantic_smoothing_enabled: bool,
     max_sentence_silence_ms: u32,
     hotwords: Vec<String>,
-    pcm: Vec<u8>,
+    pcm: &[u8],
     on_update: impl FnMut(TranscriptUpdate) + Send + 'static,
 ) -> Result<String, AsrError> {
     if pcm.len() < 2 || pcm.len() & 1 != 0 {

@@ -61,6 +61,13 @@ pub struct RecognitionContext {
     pub input_device_id: String,
 }
 
+impl RecognitionContext {
+    pub fn take_over_locally(&mut self) {
+        self.local_result = true;
+        self.auto_reason = Some(crate::local_asr::AutoReason::CloudInterrupted);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryRecord {
@@ -868,8 +875,20 @@ mod tests {
             .get("autoReason")
             .is_none());
         context.auto_reason = Some(AutoReason::GpuBusy);
+        assert_eq!(
+            serde_json::to_value(&context).unwrap()["autoReason"],
+            "gpuBusy"
+        );
+        context.auto_reason = Some(AutoReason::CloudPreferred);
+        assert_eq!(
+            serde_json::to_value(&context).unwrap()["autoReason"],
+            "cloudPreferred"
+        );
+        context.take_over_locally();
         let mut saved = serde_json::to_value(context).unwrap();
-        assert_eq!(saved["autoReason"], "gpuBusy");
+        assert_eq!(saved["autoReason"], "cloudInterrupted");
+        assert_eq!(saved["localResult"], true);
+        assert_eq!(saved["localOnly"], false);
         saved["autoReason"] = serde_json::json!("newerVersion");
         let recovered: RecognitionContext = serde_json::from_value(saved).unwrap();
         assert_eq!(recovered.auto_reason, Some(AutoReason::Unknown));
