@@ -2631,6 +2631,8 @@ input[type="range"]#gain-db {
   box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
 }
 .asr-switch button:disabled { opacity: .5; }
+#auto-preference-row .asr-switch button { min-width: 90px; }
+#recognition-mode-row .set-title:has(+ #recognition-mode-hint:empty) { margin-bottom: 0; }
 .model-actions { display: flex; align-items: center; gap: 12px; font-variant-numeric: tabular-nums; }
 .model-license { margin-left: 6px; color: inherit; text-decoration: none; }
 .model-license:hover { color: var(--text); text-decoration: underline; }

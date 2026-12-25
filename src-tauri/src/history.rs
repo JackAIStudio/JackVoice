@@ -48,6 +48,8 @@ pub struct RecognitionContext {
     pub local_only: bool,
     #[serde(default)]
     pub local_result: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reason: Option<crate::local_asr::AutoReason>,
     #[serde(default)]
     pub hotwords: Vec<String>,
     pub semantic_punctuation_enabled: bool,
@@ -57,6 +59,31 @@ pub struct RecognitionContext {
     pub input_gain_db: f32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub input_device_id: String,
+}
+
+impl RecognitionContext {
+    pub fn take_over_locally(&mut self, reason: crate::local_asr::AutoReason) {
+        self.local_result = true;
+        self.auto_reason = Some(reason);
+    }
+}
+
+/// Record the delivery outcome separately from ASR. No target, clipboard,
+/// input field or cursor data belongs in history.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryStatus {
+    Inserted,
+    /// The paste command was sent and read, but the editor did not expose an exact edit.
+    PasteSent,
+    Unconfirmed,
+    Interrupted,
+    Manual,
+    Preview,
+    Memo,
+    Copied,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +102,8 @@ pub struct HistoryRecord {
     /// completed / noSpeech / failed / localFailed / retrying。旧记录默认视为已完成。
     #[serde(default = "default_recognition_status")]
     pub recognition_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_status: Option<DeliveryStatus>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub recognition_error: String,
     /// 本地录音链路异常时记录原因；此时关联 WAV 可能只包含异常前的音频。
@@ -196,6 +225,7 @@ pub fn append(dir: &Path, entry: HistoryAppend<'_>) -> Result<(), String> {
             audio: entry.audio,
             recognition: entry.recognition,
             recognition_status: recognition_status.into(),
+            delivery_status: None,
             recognition_error,
             recording_error: entry.recording_error.unwrap_or_default(),
             audio_missing: false,
@@ -206,6 +236,17 @@ pub fn append(dir: &Path, entry: HistoryAppend<'_>) -> Result<(), String> {
             records.drain(0..excess);
         }
 
+        persist_records(dir, &records)
+    })
+}
+
+pub fn set_delivery_status(dir: &Path, id: &str, status: DeliveryStatus) -> Result<(), String> {
+    with_history_lock(|| {
+        let mut records = load_records(dir);
+        let Some(record) = records.iter_mut().find(|record| record.id == id) else {
+            return Ok(());
+        };
+        record.delivery_status = Some(status);
         persist_records(dir, &records)
     })
 }
@@ -681,6 +722,44 @@ mod tests {
     }
 
     #[test]
+    fn delivery_metadata_is_separate_from_recognition_and_never_recreates_deleted_records() {
+        let dir = temp_dir();
+        append(
+            &dir,
+            HistoryAppend {
+                id: "test".into(),
+                text: "听写文字",
+                duration_ms: 1200,
+                audio: None,
+                recognition: None,
+                recording_error: None,
+                recognition_error: None,
+            },
+        )
+        .unwrap();
+        let initial = record_by_id(&dir, "test").unwrap();
+        assert_eq!(initial.delivery_status, None);
+        set_delivery_status(&dir, "test", DeliveryStatus::Unconfirmed).unwrap();
+        let record = record_by_id(&dir, "test").unwrap();
+        assert_eq!(record.text, initial.text);
+        assert_eq!(record.recognition_status, "completed");
+        assert_eq!(record.finished_at_ms, initial.finished_at_ms);
+        assert_eq!(
+            serde_json::to_value(record).unwrap()["deliveryStatus"],
+            "unconfirmed"
+        );
+        set_delivery_status(&dir, "test", DeliveryStatus::PasteSent).unwrap();
+        let sent = record_by_id(&dir, "test").unwrap();
+        assert_eq!(
+            serde_json::to_value(sent).unwrap()["deliveryStatus"],
+            "pasteSent"
+        );
+        set_delivery_status(&dir, "missing", DeliveryStatus::Copied).unwrap();
+        assert_eq!(load(&dir).records.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn interrupted_recording_with_pcm_preserves_recoverable_partial_file() {
         let dir = temp_dir();
         let id = uuid::Uuid::new_v4().to_string();
@@ -854,6 +933,38 @@ mod tests {
     }
 
     #[test]
+    fn auto_reason_is_optional_and_only_the_reason_is_persisted() {
+        use crate::local_asr::AutoReason;
+        let old = serde_json::json!({
+            "semanticPunctuationEnabled":true,"maxSentenceSilenceMs":0,"inputGainDb":0
+        });
+        let mut context: RecognitionContext = serde_json::from_value(old).unwrap();
+        assert!(context.auto_reason.is_none());
+        assert!(serde_json::to_value(&context)
+            .unwrap()
+            .get("autoReason")
+            .is_none());
+        context.auto_reason = Some(AutoReason::GpuBusy);
+        assert_eq!(
+            serde_json::to_value(&context).unwrap()["autoReason"],
+            "gpuBusy"
+        );
+        context.auto_reason = Some(AutoReason::CloudPreferred);
+        assert_eq!(
+            serde_json::to_value(&context).unwrap()["autoReason"],
+            "cloudPreferred"
+        );
+        context.take_over_locally(AutoReason::CloudInterrupted);
+        let mut saved = serde_json::to_value(context).unwrap();
+        assert_eq!(saved["autoReason"], "cloudInterrupted");
+        assert_eq!(saved["localResult"], true);
+        assert_eq!(saved["localOnly"], false);
+        saved["autoReason"] = serde_json::json!("newerVersion");
+        let recovered: RecognitionContext = serde_json::from_value(saved).unwrap();
+        assert_eq!(recovered.auto_reason, Some(AutoReason::Unknown));
+    }
+
+    #[test]
     fn local_failure_and_interrupted_local_retry_never_join_the_cloud_queue() {
         for (local_only, local_result) in [(true, false), (false, true), (true, true)] {
             let dir = temp_dir();
@@ -870,6 +981,7 @@ mod tests {
                     recognition: Some(RecognitionContext {
                         local_only,
                         local_result,
+                        auto_reason: None,
                         hotwords: vec![],
                         semantic_punctuation_enabled: true,
                         semantic_smoothing_enabled: false,

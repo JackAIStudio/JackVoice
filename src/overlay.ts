@@ -1,11 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { inputSignalNotice, inputStatusLabel, type InputSignal } from "./input-signal";
+import { inputSignalNotice, inputStatusLabel, resultLabel, type InputSignal } from "./input-signal";
 
 type UiState = {
   phase: string;
   recognitionPhase: string;
+  autoReason?: string;
+  resultId?: string;
+  resultStatus?: string;
   status: string;
   transcript: string;
   needsCopyPrompt: boolean;
@@ -26,8 +29,7 @@ type UiState = {
 };
 
 type DeliveryResult = {
-  pasted: boolean;
-  copied: boolean;
+  status: "inserted" | "pasteSent" | "unconfirmed" | "copied";
   message: string;
 };
 
@@ -172,7 +174,7 @@ function resetAudioMeter() {
 let resultActive = false;
 /** 这张结果卡片来自自动结束：「重试」改叫「插入」。 */
 let resultAuto = false;
-let resultStatusText = "未检测到插入";
+let resultStatusText = "未确认插入";
 let copyDismissTimer: number | undefined;
 
 const COPY_FEEDBACK_MS = 900;
@@ -195,7 +197,7 @@ function enterResultMode(state?: UiState | null) {
   resultActive = true;
   const autoText = autoStopText(state?.autoStopReason);
   resultAuto = autoText !== null;
-  resultStatusText = autoText ?? "未检测到插入";
+  resultStatusText = autoText ?? resultLabel(state?.resultStatus);
   const retry = retryBtn();
   const copy = copyBtn();
   if (retry) {
@@ -239,12 +241,12 @@ function exitResultMode() {
   copy?.classList.add("hidden");
 }
 
-async function dismissResult() {
-  exitResultMode();
+async function dismissResult(resultId = lastState?.resultId) {
+  if (!resultId || lastState?.resultId !== resultId) return;
   try {
-    await invoke("dismiss_overlay");
+    await invoke("dismiss_overlay", { resultId });
   } catch {
-    // Ignore hide failures; the capsule auto-hides on the next session anyway.
+    await refresh();
   }
 }
 
@@ -313,10 +315,11 @@ function renderStatus(state: UiState) {
   } else if (notice) {
     status.textContent = notice;
   } else if (label) {
-    status.textContent = state.recognitionPhase === "local" && !inputNotice && !silenceText
-      ? "本地 · " + label : label;
+    status.textContent = label;
   } else if (state.phase === "finalizing") {
-    status.textContent = state.sessionPinned ? "正在收入待办…" : "正在整理文字…";
+    status.textContent = state.recognitionPhase === "inserting" ? "正在插入…"
+      : state.recognitionPhase === "localFallback" ? "云端未完成 · 本地补转中…"
+      : state.sessionPinned ? "正在收入待办…" : "正在整理文字…";
   } else {
     status.textContent = state.phase === "error" ? "听写未完成" : "待命";
   }
@@ -388,20 +391,24 @@ function renderClock() {
 }
 
 async function copyResult() {
+  const resultId = lastState?.resultId;
+  if (!resultId) return;
   const retry = retryBtn();
   const copy = copyBtn();
   if (retry) retry.disabled = true;
   if (copy) copy.disabled = true;
   try {
-    await invoke("copy_last_transcript");
+    await invoke("copy_last_transcript", { resultId });
+    if (lastState?.resultId !== resultId) return;
     resultStatusText = "已复制到剪贴板";
     const status = statusEl();
     if (status) status.textContent = resultStatusText;
     if (copyDismissTimer) window.clearTimeout(copyDismissTimer);
     copyDismissTimer = window.setTimeout(() => {
-      void dismissResult();
+      void dismissResult(resultId);
     }, COPY_FEEDBACK_MS);
   } catch {
+    if (lastState?.resultId !== resultId) return;
     resultStatusText = "复制失败，请重试";
     const status = statusEl();
     if (status) status.textContent = resultStatusText;
@@ -411,6 +418,8 @@ async function copyResult() {
 }
 
 async function retryResult() {
+  const resultId = lastState?.resultId;
+  if (!resultId) return;
   const retry = retryBtn();
   const copy = copyBtn();
   if (retry) retry.disabled = true;
@@ -420,19 +429,19 @@ async function retryResult() {
   if (status) status.textContent = resultStatusText;
 
   try {
-    const delivery = await invoke<DeliveryResult>("retry_last_transcript");
-    if (delivery.pasted) {
-      exitResultMode();
-      return;
-    }
-    resultStatusText = resultAuto ? "未能插入 · 剪贴板未改变" : "仍未插入 · 剪贴板未改变";
+    const delivery = await invoke<DeliveryResult>("retry_last_transcript", { resultId });
+    if (lastState?.resultId !== resultId || delivery.status !== "unconfirmed") return;
+    resultStatusText = "未确认插入";
     paintResultChrome();
   } catch {
-    resultStatusText = resultAuto ? "插入失败 · 剪贴板未改变" : "重试失败 · 剪贴板未改变";
+    if (lastState?.resultId !== resultId) return;
+    resultStatusText = "重试失败";
     paintResultChrome();
   } finally {
-    if (retry) retry.disabled = false;
-    if (copy) copy.disabled = false;
+    if (lastState?.resultId === resultId) {
+      if (retry) retry.disabled = false;
+      if (copy) copy.disabled = false;
+    }
   }
 }
 
@@ -725,6 +734,7 @@ function dropExpandedLayout() {
 }
 
 function applyState(state: UiState) {
+  if (resultActive && lastState?.resultId !== state.resultId) exitResultMode();
   lastState = state;
 
   // 新一轮听写 / 收尾 / 错误优先于短暂的居中闪现。
@@ -1123,16 +1133,12 @@ window.addEventListener("DOMContentLoaded", async () => {
     else paintSheetClip();
   });
 
-  await refresh();
-  // Restore the result card if the webview reloaded while it was pending.
-  const initial = await invoke<UiState>("get_state").catch(() => null);
-  if (initial?.needsCopyPrompt && (initial.transcript || "").trim()) {
-    enterResultMode(initial);
-  }
-
+  // Subscribe before reading the initial snapshot. A single state event owns
+  // both the result text and buttons, including delayed recovery cards.
   await listen<UiState>("jackvoice://state", (event) => {
     applyState(event.payload);
   });
+  await refresh();
 
   await listen("jackvoice://overlay-collapsed", () => {
     dropExpandedLayout();
@@ -1160,21 +1166,6 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   await listen<number>("jackvoice://level", (event) => {
     setAudioLevel(event.payload || 0);
-  });
-
-  await listen<DeliveryResult>("jackvoice://delivery", async (event) => {
-    const delivery = event.payload;
-    const state = await invoke<UiState>("get_state").catch(() => null);
-    if (state) applyState(state);
-    // 胶囊藏不藏由后端定：插进去了它会自己收起（收尾的 report_finalize、
-    // 手动重试的 retry_last_transcript 都是）。这里不能再调 dismiss_overlay ——
-    // 投递事件到达时用户可能已经按下 Option+Space 开了新一轮，前端一藏，
-    // 新一轮就成了「在录但看不见」。
-    if (delivery.pasted) {
-      exitResultMode();
-    } else if (state?.phase === "idle" && (state.transcript || "").trim()) {
-      enterResultMode(state);
-    }
   });
 
   const flashActive = await invoke<boolean>("overlay_ready").catch(() => false);

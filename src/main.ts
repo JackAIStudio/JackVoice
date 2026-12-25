@@ -14,9 +14,41 @@ type PermissionStatus = {
 };
 
 type RecognitionMode = "auto" | "local" | "cloud";
+type AutoPreference = "local" | "cloud";
+const autoReasons = {
+  localPreferred: "本地优先",
+  cloudPreferred: "云端优先",
+  noModel: "离线模型不可用",
+  noKey: "未配置豆包",
+  offline: "网络不可用",
+  recentCloudFailure: "近期云端连接异常",
+  memoryPressure: "系统内存压力较高",
+  gpuBusy: "GPU 持续繁忙",
+  cpuBusy: "CPU 持续繁忙",
+  cloudInterrupted: "云端中断，已转本地",
+  connectTimeout: "连接豆包超时，已转本地",
+  connectFailed: "连接豆包失败，已转本地",
+  streamStalled: "云端响应超时，已转本地",
+  streamBacklog: "音频发送积压，已转本地",
+  finishTimeout: "等待云端终稿超时，已转本地",
+  finishFailed: "云端未完成收尾，已转本地",
+  emptyCloudResult: "云端终稿为空，已转本地",
+};
+const deliveryLabels = {
+  inserted: "已插入",
+  pasteSent: "已发送粘贴",
+  unconfirmed: "未确认插入",
+  interrupted: "下一轮已开始，未自动插入",
+  manual: "未自动插入",
+  preview: "仅保留预览，未自动插入",
+  memo: "已收入待办",
+  copied: "已复制",
+};
 type ModelStatus = { supported: boolean; installed: boolean; downloading: boolean; bytes: number; total: number };
 type UiState = {
   recognitionMode: RecognitionMode;
+  autoReason?: keyof typeof autoReasons;
+  autoPreference: AutoPreference;
   phase: string;
   recognitionPhase: string;
   status: string;
@@ -132,6 +164,7 @@ type HistoryRecord = {
   recognition?: {
     localOnly?: boolean;
     localResult?: boolean;
+    autoReason?: keyof typeof autoReasons;
     hotwords: string[];
     semanticPunctuationEnabled: boolean;
     semanticSmoothingEnabled: boolean;
@@ -139,6 +172,7 @@ type HistoryRecord = {
     inputGainDb: number;
     inputDeviceId: string;
   };
+  deliveryStatus?: keyof typeof deliveryLabels;
   recognitionStatus?: "completed" | "noSpeech" | "failed" | "localFailed" | "retrying";
   recognitionError?: string;
   recordingError?: string;
@@ -1286,8 +1320,17 @@ function renderHistoryDetail(record: HistoryRecord) {
     infoGrid.append(term, description);
   };
   addInfo("完成时间", date.toLocaleString("zh-CN"));
-  if (record.recognition?.localResult || record.recognition?.localOnly) {
-    addInfo("识别", record.recognition.localOnly ? "仅本地" : "本地 · 有道 R2T2");
+  const recognition = record.recognition;
+  if (recognition?.localResult || recognition?.localOnly) {
+    addInfo("识别", recognition.localOnly ? "仅本地" : "本地 · 有道 R2T2");
+  } else if (recognition?.autoReason && ["completed", "noSpeech"].includes(record.recognitionStatus ?? "")) {
+    addInfo("识别", "云端 · 豆包");
+  }
+  if (recognition?.autoReason && autoReasons[recognition.autoReason]) {
+    addInfo("自动选择", autoReasons[recognition.autoReason]);
+  }
+  if (record.deliveryStatus && deliveryLabels[record.deliveryStatus]) {
+    addInfo("听写结束时", deliveryLabels[record.deliveryStatus]);
   }
   addInfo("文字", `${record.charCount} 字`);
   if (record.audio && !record.audioMissing) {
@@ -1919,13 +1962,26 @@ async function removeReplacement(from: string) {
 let modelStatus: ModelStatus | null = null;
 let modelError = "";
 let pendingModelAction = false;
+let savingRecognition = false;
 let statusTimer: number | undefined;
+
+function autoPreferenceHint(preference: AutoPreference, installed: boolean, hasKey: boolean) {
+  if (!hasKey) return installed ? "未连接豆包，使用本地识别" : "下载离线模型或连接豆包即可听写";
+  if (!installed) return preference === "cloud"
+    ? "当前使用豆包，下载离线模型后可在断网时接管"
+    : "当前使用豆包，下载离线模型后优先使用本地";
+  return preference === "cloud"
+    ? "每次优先使用豆包，断网或识别失败时转为本地"
+    : "使用本地识别，电脑繁忙时使用豆包";
+}
 
 function renderRecognitionMode() {
   if (!currentState || !modelStatus) return;
   const { supported, installed, downloading, bytes, total } = modelStatus;
   const mode = currentState.recognitionMode;
+  const locked = savingRecognition || !["idle", "error"].includes(currentState.phase);
   $("#recognition-mode-row")?.classList.toggle("hidden", !supported && mode !== "local");
+  $("#auto-preference-row")?.classList.toggle("hidden", !supported || mode !== "auto");
   $("#offline-model-row")?.classList.toggle("hidden", !supported);
   $("#cloud-credential-row")?.classList.toggle("hidden", mode === "local");
   for (const id of ["#semantic-smoothing", "#silence-ms"]) {
@@ -1935,15 +1991,20 @@ function renderRecognitionMode() {
   if (hint) {
     hint.textContent = mode === "local"
       ? installed ? "听写音频仅在本机处理" : "离线模型不可用，仅保存录音"
-      : mode === "cloud" ? "通过豆包识别，断网时保留录音"
-      : !installed ? "下载模型后可在断网时自动切换"
-      : currentState.hasVolcApiKey ? "优先豆包，连接异常时转为本地" : "未连接豆包，使用本地识别";
+      : mode === "cloud" ? "通过豆包识别，断网时保留录音" : "";
+  }
+  const preferenceHint = $("#auto-preference-hint");
+  if (preferenceHint) {
+    preferenceHint.textContent = autoPreferenceHint(currentState.autoPreference, installed, currentState.hasVolcApiKey);
   }
   for (const el of document.querySelectorAll<HTMLButtonElement>("[data-asr-mode]")) {
     el.setAttribute("aria-pressed", String(el.dataset.asrMode === mode));
-    el.disabled = (el.dataset.asrMode === "local" && !installed)
-      || !["idle", "error"].includes(currentState.phase);
+    el.disabled = locked || (el.dataset.asrMode === "local" && !installed);
     el.title = el.disabled && el.dataset.asrMode === "local" && !installed ? "需先下载离线模型" : "";
+  }
+  for (const el of document.querySelectorAll<HTMLButtonElement>("[data-auto-preference]")) {
+    el.setAttribute("aria-pressed", String(el.dataset.autoPreference === currentState.autoPreference));
+    el.disabled = locked || mode !== "auto" || !supported;
   }
   const action = $("#offline-model-action") as HTMLButtonElement | null;
   const status = $("#offline-model-status");
@@ -2558,11 +2619,15 @@ function renderOnboardingCompletion(state: UiState) {
   const title = $("#ob-complete-title");
   const copy = $("#ob-complete-copy");
   const detail = $("#ob-complete-detail");
-  if (modelStatus?.installed && state.recognitionMode !== "cloud" &&
-      (state.recognitionMode === "local" || !state.hasVolcApiKey)) {
+  if (modelStatus?.installed && state.recognitionMode !== "cloud") {
     if (title) title.textContent = "本地识别已就绪";
     if (copy) copy.textContent = "现在可以离线听写。";
-    if (detail) detail.textContent = "听写音频与文字保存在本机。";
+    if (detail) {
+      const automatic = state.recognitionMode === "auto" && state.hasVolcApiKey;
+      detail.textContent = !automatic ? "听写音频与文字保存在本机。"
+        : state.autoPreference === "cloud" ? "优先将音频发送至豆包，断网或识别失败时转为本地。"
+        : "优先使用本地识别，电脑繁忙时会将本轮音频发送至豆包。";
+    }
   } else if (state.volcCredentialStatus === "verified" && !state.volcCredentialWarning) {
     if (title) title.textContent = "准备就绪";
     if (copy) copy.innerHTML = "现在按下 <kbd class=\"shortcut\">⌥ + Space</kbd> 开始语音输入；说完再按一次结束，文字会自动插入。";
@@ -2826,12 +2891,22 @@ function bindNav() {
 function bindSettingsModal() {
   void checkModelStatus();
   $("#offline-model-action")?.addEventListener("click", () => void modelAction());
-  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-asr-mode]")) {
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-asr-mode], [data-auto-preference]")) {
     button.addEventListener("click", async () => {
-      const mode = button.dataset.asrMode;
-      if (mode === currentState?.recognitionMode) return;
-      try { applyState(await invoke<UiState>("set_recognition_mode", { mode })); }
-      catch (error) { showToast(String(error), "error"); }
+      if (!currentState || savingRecognition) return;
+      const { asrMode, autoPreference } = button.dataset;
+      if (asrMode === currentState.recognitionMode) return;
+      if (autoPreference && (currentState.recognitionMode !== "auto" || autoPreference === currentState.autoPreference)) return;
+      savingRecognition = true;
+      renderRecognitionMode();
+      try {
+        applyState(await invoke<UiState>("set_recognition_mode", { mode: asrMode ?? "auto", autoPreference }));
+      } catch (error) {
+        showToast(String(error), "error");
+      } finally {
+        savingRecognition = false;
+        renderRecognitionMode();
+      }
     });
   }
   $("#open-settings")?.addEventListener("click", openSettings);

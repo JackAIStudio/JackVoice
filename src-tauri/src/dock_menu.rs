@@ -2,7 +2,7 @@
 //! Tauri 没有 Dock 菜单 API，通过 AppKit 的 applicationDockMenu: 返回原生菜单。
 
 #[cfg(any(target_os = "macos", test))]
-use crate::local_asr::{Mode, ModelStatus};
+use crate::local_asr::{AutoPreference, Mode, ModelStatus};
 use tauri::AppHandle;
 
 #[cfg(any(target_os = "macos", test))]
@@ -88,7 +88,15 @@ fn recognition_choices(
         .into_iter()
         .map(|(id, mode, title)| MenuChoice {
             id,
-            title: title.into(),
+            title: if mode == Mode::Auto && model.supported {
+                let preference = match ui.auto_preference {
+                    AutoPreference::Local => "本地优先",
+                    AutoPreference::Cloud => "云端优先",
+                };
+                format!("{title}（{preference}）")
+            } else {
+                title.into()
+            },
             checked: mode == ui.recognition_mode,
             enabled: enabled && (mode != Mode::Local || model.installed),
         })
@@ -160,7 +168,7 @@ mod imp {
                     return;
                 }
                 // 与设置页共用同一条命令，点击时再次检查录音和重转状态。
-                if let Err(error) = crate::set_recognition_mode(mode, state, app.clone()) {
+                if let Err(error) = crate::set_recognition_mode(mode, None, state, app.clone()) {
                     eprintln!("[dock-menu] 切换识别方式失败：{error}");
                     let _ = app.emit("jackvoice://dock-error", error);
                 }
@@ -358,7 +366,7 @@ mod tests {
             let choices = recognition_choices(&ui, &model, true);
             assert_eq!(choices.len(), 3);
             for (option, (mode, label)) in choices.iter().zip([
-                (Mode::Auto, "自动"),
+                (Mode::Auto, "自动（本地优先）"),
                 (Mode::Local, "仅本地"),
                 (Mode::Cloud, "仅云端"),
             ]) {
@@ -370,6 +378,11 @@ mod tests {
         }
         assert_eq!(mode_for_tag(0), None);
         assert_eq!(mode_for_tag(-1), None);
+        ui.auto_preference = AutoPreference::Cloud;
+        assert_eq!(
+            recognition_choices(&ui, &model, true)[0].title,
+            "自动（云端优先）"
+        );
     }
 
     #[test]

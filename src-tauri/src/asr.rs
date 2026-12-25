@@ -661,7 +661,7 @@ pub async fn transcribe_pcm(
     semantic_smoothing_enabled: bool,
     max_sentence_silence_ms: u32,
     hotwords: Vec<String>,
-    pcm: Vec<u8>,
+    pcm: &[u8],
     on_update: impl FnMut(TranscriptUpdate) + Send + 'static,
 ) -> Result<String, AsrError> {
     if pcm.len() < 2 || pcm.len() & 1 != 0 {
@@ -689,10 +689,10 @@ pub async fn transcribe_pcm(
 }
 
 #[cfg(test)]
-mod volc_protocol_tests {
+pub(crate) mod volc_protocol_tests {
     use super::*;
 
-    fn server_response_frame(flags: u8, sequence: i32, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn server_response_frame(flags: u8, sequence: i32, payload: &[u8]) -> Vec<u8> {
         let mut frame = vec![
             0b0001_0001,
             (SAUC_MSG_SERVER_FULL_RESPONSE << 4) | flags,
@@ -705,7 +705,7 @@ mod volc_protocol_tests {
         frame
     }
 
-    async fn test_pair(
+    pub(crate) async fn test_pair(
         on_update: impl FnMut(TranscriptUpdate) + Send + 'static,
     ) -> (
         RealtimeSession,

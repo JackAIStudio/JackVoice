@@ -477,6 +477,16 @@
                   <button type="button" data-asr-mode="cloud">仅云端</button>
                 </div>
               </div>
+              <div class="set-row hidden" id="auto-preference-row">
+                <div>
+                  <div class="set-title">优先使用</div>
+                  <div class="set-desc" id="auto-preference-hint"></div>
+                </div>
+                <div class="asr-switch" role="group" aria-label="优先使用" aria-describedby="auto-preference-hint">
+                  <button type="button" data-auto-preference="local">本地</button>
+                  <button type="button" data-auto-preference="cloud">云端</button>
+                </div>
+              </div>
               <div class="set-row hidden" id="offline-model-row">
                 <div>
                   <div class="set-title">离线模型</div>
@@ -528,7 +538,7 @@
               </div>
               <div class="set-row">
                 <div>
-                  <div class="set-title">自动整理口语</div>
+                  <div class="set-title">自动整理口语（仅云端）</div>
                   <div class="set-desc">自动去掉“嗯、呃”和重复说法，让文字更简洁。开启后，文字可能与原话略有不同。</div>
                 </div>
                 <label class="switch" aria-label="自动整理口语">
@@ -538,7 +548,7 @@
               </div>
               <div class="set-row">
                 <div>
-                  <div class="set-title">停顿后自动断句</div>
+                  <div class="set-title">停顿后自动断句（仅云端）</div>
                   <div class="set-desc">可按停顿结束当前句；关闭后在停止听写时统一定稿。</div>
                 </div>
                 <select id="silence-ms" aria-label="停顿后自动断句时间">

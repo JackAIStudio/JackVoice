@@ -2,9 +2,13 @@ use crate::asr::{RealtimeSession, TranscriptUpdate, VolcAsrConfig, ASR_ENGINE_NA
 use crate::audio::{self, AudioCapture, InputDeviceInfo, InputDevicePreference};
 use crate::credentials::{CredentialMode, CredentialSource};
 use crate::delivery::{self, DeliveryResult};
-use crate::history::{AudioRecorder, HistoryAppend, RecognitionContext, RecognitionPatch};
+use crate::history::{
+    AudioRecorder, DeliveryStatus, HistoryAppend, RecognitionContext, RecognitionPatch,
+};
 use crate::input_signal::{InputActivity, InputSignal};
-use crate::local_asr::{Engine, LocalTake, Mode, Vocabulary};
+use crate::local_asr::{
+    AutoPreference, AutoReason, Engine, LocalTake, Mode, Plan, Route, Router, Vocabulary,
+};
 use crate::output_mute::OutputMuteGuard;
 use crate::settings::{self, AppSettings};
 use parking_lot::Mutex;
@@ -136,10 +140,12 @@ pub struct SaveHotwordsResult {
 #[serde(rename_all = "camelCase")]
 pub struct UiState {
     pub recognition_mode: Mode,
+    pub auto_preference: AutoPreference,
     pub phase: String,
     /// idle / connecting / streaming / unavailable / error / finalizing。
     /// 录音生命周期由 `phase` 表达，识别状态绝不能反向控制本地录音。
     pub recognition_phase: String,
+    pub auto_reason: Option<AutoReason>,
     pub status: String,
     pub transcript: String,
     pub has_volc_api_key: bool,
@@ -176,6 +182,9 @@ pub struct UiState {
     /// True when the last dictation ended without a detected insertion,
     /// so the overlay should offer retry and explicit-copy actions.
     pub needs_copy_prompt: bool,
+    /// Only actions for the currently visible result may modify it.
+    pub result_id: Option<String>,
+    pub result_status: Option<DeliveryStatus>,
     /// Transient microphone notice (fallback / disconnect / restore) shown
     /// as a toast on the capsule. `mic_notice_seq` increments on every new
     /// notice so the frontend can re-trigger its timer.
@@ -215,8 +224,10 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             recognition_mode: Mode::Auto,
+            auto_preference: AutoPreference::default(),
             phase: "idle".into(),
             recognition_phase: "idle".into(),
+            auto_reason: None,
             status: "准备就绪。按 Option+Space 开始听写。".into(),
             transcript: String::new(),
             has_volc_api_key: false,
@@ -244,6 +255,8 @@ impl Default for UiState {
             mic_testing: false,
             last_delivery_message: String::new(),
             needs_copy_prompt: false,
+            result_id: None,
+            result_status: None,
             mic_notice: String::new(),
             mic_notice_seq: 0,
             shortcut: "Alt+Space".into(),
@@ -292,6 +305,7 @@ struct RecordingSession {
     audio_rx: mpsc::Receiver<Vec<u8>>,
     control_rx: mpsc::Receiver<SessionControl>,
     settings: AppSettings,
+    plan: Plan,
     actual_input_device_id: String,
     _busy: TakeGuard,
 }
@@ -332,8 +346,66 @@ impl Drop for TakeGuard {
     }
 }
 
+/// A new take is never blocked by an earlier paste. If that paste did not
+/// complete, keep the text for manual recovery once the capsule is free.
+/// Access only under the UI lock, never while calling AppKit.
+#[derive(Default)]
+struct PendingResults {
+    interrupted: HashSet<u64>,
+    ready: VecDeque<(String, String, DeliveryStatus)>,
+}
+
+impl PendingResults {
+    fn start_next(&mut self, previous: u64, ui: &mut UiState) {
+        if ui.phase == "finalizing" {
+            self.interrupted.insert(previous);
+        }
+        ui.needs_copy_prompt = false;
+        ui.result_id = None;
+        ui.result_status = None;
+    }
+
+    fn finish_interrupted(
+        &mut self,
+        session_id: u64,
+        id: String,
+        text: String,
+        outcome: Option<DeliveryStatus>,
+    ) {
+        if !self.interrupted.remove(&session_id) || text.trim().is_empty() {
+            return;
+        }
+        let status = match outcome {
+            Some(DeliveryStatus::Preview) => DeliveryStatus::Preview,
+            Some(
+                DeliveryStatus::Interrupted | DeliveryStatus::Unconfirmed | DeliveryStatus::Manual,
+            ) => DeliveryStatus::Interrupted,
+            // Confirmed, pinned or explicitly cancelled results must not resurface.
+            _ => return,
+        };
+        self.ready.push_back((id, text, status));
+    }
+
+    fn promote(&mut self, ui: &mut UiState) -> bool {
+        if ui.phase != "idle" || ui.needs_copy_prompt {
+            return false;
+        }
+        let Some((id, text, status)) = self.ready.pop_front() else {
+            return false;
+        };
+        ui.transcript = text;
+        ui.result_id = Some(id);
+        ui.result_status = Some(status);
+        ui.needs_copy_prompt = true;
+        ui.auto_stop_reason.clear();
+        ui.last_delivery_message = "上一条听写未确认插入".into();
+        true
+    }
+}
+
 pub struct AppState {
     pub local_engine: Engine,
+    router: Router,
     shared_data_dir: PathBuf,
     variant_data_dir: PathBuf,
     credential_mode: CredentialMode,
@@ -350,6 +422,7 @@ pub struct AppState {
     retry_gate: tokio::sync::Mutex<()>,
     /// 后台收尾串行化。收尾可以慢，但不能两轮同时往同一个输入位置粘贴。
     finish_gate: tokio::sync::Mutex<()>,
+    pending_results: Mutex<PendingResults>,
     /// 最近一次已经完成投递的轮次。用它保证文字按轮次顺序落地：
     /// 更近的一轮先粘贴成功时，更早的一轮不再插队。
     last_delivered_session: AtomicU64,
@@ -436,8 +509,9 @@ impl AppState {
         // only see that prompt when they reach the mic setup step or start a
         // mic test / dictation, not the moment the app opens. Devices are
         // populated lazily: onboarding mic step, settings, or mic test.
-        Ok(Self {
+        let state = Self {
             local_engine: Engine::new(&shared_data_dir),
+            router: Router::default(),
             shared_data_dir,
             variant_data_dir,
             credential_mode,
@@ -450,11 +524,46 @@ impl AppState {
             retrying_records: Mutex::new(HashSet::new()),
             retry_gate: tokio::sync::Mutex::new(()),
             finish_gate: tokio::sync::Mutex::new(()),
+            pending_results: Mutex::default(),
             last_delivered_session: AtomicU64::new(0),
             takes_in_flight: Arc::new(AtomicUsize::new(0)),
             glossary_sync_gate: tokio::sync::Mutex::new(()),
             session_epoch: AtomicU64::new(0),
-        })
+        };
+        state.refresh_auto_monitor();
+        Ok(state)
+    }
+
+    pub fn refresh_auto_monitor(&self) {
+        self.configure_auto_monitor(&self.settings.lock());
+    }
+
+    fn configure_auto_monitor(&self, settings: &AppSettings) {
+        self.router.configure(
+            settings.recognition_mode,
+            settings.auto_preference,
+            !settings.volc_api_key.trim().is_empty(),
+            self.local_engine.ready(),
+        );
+    }
+
+    fn recognition_plan(&self, settings: &AppSettings) -> Plan {
+        self.router.plan(
+            settings.recognition_mode,
+            settings.auto_preference,
+            !settings.volc_api_key.trim().is_empty(),
+            settings.recognition_mode != Mode::Cloud && self.local_engine.ready(),
+        )
+    }
+
+    fn prepare_take(&self, settings: &AppSettings) -> Plan {
+        let plan = self.recognition_plan(settings);
+        if plan.route == Route::Local {
+            self.local_engine.prewarm();
+        } else if plan.offloaded() && self.takes_in_flight.load(Ordering::Acquire) == 0 {
+            self.local_engine.release_idle();
+        }
+        plan
     }
 
     /// 是否有一轮听写正在进行（录音中，或刚停表还在后台整理文字）。
@@ -481,7 +590,11 @@ impl AppState {
         self.retry_gate.try_lock().is_ok() && !self.busy_with_a_take()
     }
 
-    pub fn set_recognition_mode(&self, mode: Mode) -> Result<UiState, String> {
+    pub fn set_recognition_mode(
+        &self,
+        mode: Mode,
+        auto_preference: Option<AutoPreference>,
+    ) -> Result<UiState, String> {
         // Serialize mode changes with upload decisions, including manual retries.
         let _retry = self
             .retry_gate
@@ -497,10 +610,15 @@ impl AppState {
         let mut settings = self.settings.lock();
         let mut updated = settings.clone();
         updated.recognition_mode = mode;
+        if let Some(preference) = auto_preference {
+            updated.auto_preference = preference;
+        }
         self.save_settings(&updated)?;
         *settings = updated;
+        self.configure_auto_monitor(&settings);
         let mut ui = self.ui.lock();
         ui.recognition_mode = mode;
+        ui.auto_preference = settings.auto_preference;
         if mode == Mode::Local {
             self.local_engine.prewarm();
         }
@@ -525,15 +643,66 @@ impl AppState {
         ui.session_pinned = pinned;
     }
 
-    pub fn apply_delivery_result(&self, delivery: &DeliveryResult) -> UiState {
-        let mut ui = self.ui.lock();
-        ui.needs_copy_prompt = !delivery.pasted;
-        ui.last_delivery_message = delivery.message.clone();
-        ui.clone()
+    pub fn prompt_text(&self, id: &str) -> Result<String, String> {
+        let ui = self.ui.lock();
+        if !is_prompt(&ui, id) {
+            return Err("这条听写已收起".into());
+        }
+        Ok(ui.transcript.trim().to_string())
     }
 
-    pub fn clear_copy_prompt(&self) {
-        self.ui.lock().needs_copy_prompt = false;
+    pub fn record_delivery(&self, app: &AppHandle, id: &str, status: DeliveryStatus) {
+        if let Err(error) = crate::history::set_delivery_status(&self.shared_data_dir, id, status) {
+            eprintln!("[history] 更新插入状态失败：{error}");
+        } else {
+            let _ = app.emit("jackvoice://history", true);
+        }
+    }
+
+    pub fn dismiss_prompt(&self, app: &AppHandle, id: &str) {
+        let mut ui = self.ui.lock();
+        if !is_prompt(&ui, id) {
+            return;
+        }
+        ui.needs_copy_prompt = false;
+        ui.result_id = None;
+        ui.result_status = None;
+        self.pending_results.lock().promote(&mut ui);
+        let _ = app.emit("jackvoice://state", ui.clone());
+        drop(ui);
+        sync_finished_overlay(app);
+    }
+
+    pub async fn retry_prompt(
+        &self,
+        app: &AppHandle,
+        id: String,
+    ) -> Result<DeliveryResult, String> {
+        let _gate = self.finish_gate.lock().await;
+        let text = self.prompt_text(&id)?;
+        let target = crate::overlay::remembered_frontmost_app();
+        if let Some(target_app) = target.as_ref() {
+            crate::overlay::bring_target_forward(app, target_app);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let handle = app.clone();
+        let retry_id = id.clone();
+        let result = delivery::deliver_text_if_current(
+            app,
+            &text,
+            delivery::InsertionProbe::Unknown,
+            target.as_ref(),
+            move || is_prompt(&handle.state::<AppState>().ui.lock(), &retry_id),
+        )
+        .await;
+        if matches!(
+            result.status,
+            DeliveryStatus::Inserted | DeliveryStatus::PasteSent
+        ) {
+            self.dismiss_prompt(app, &id);
+            self.record_delivery(app, &id, result.status);
+        }
+        Ok(result)
     }
 
     pub fn shortcut(&self) -> String {
@@ -828,6 +997,7 @@ impl AppState {
             let is_saved_key = self.settings.lock().volc_api_key.trim() == api_key;
             let mut ui = self.ui.lock();
             if is_saved_key {
+                self.router.cloud_outcome(false);
                 ui.volc_credential_status = VolcCredentialStatus::Failed;
             }
             ui.status = error.clone();
@@ -847,6 +1017,8 @@ impl AppState {
         settings.volc_resource_id = resource_id;
         settings.volc_boosting_table_id = boosting_table_id.trim().to_string();
         self.save_settings(&settings)?;
+        self.router.cloud_outcome(true);
+        self.configure_auto_monitor(&settings);
         let mut ui = self.ui.lock();
         apply_settings_to_ui(&mut ui, &settings);
         ui.volc_credential_source = credential_source.as_str().into();
@@ -869,6 +1041,7 @@ impl AppState {
         )?;
         settings.volc_api_key.clear();
         self.save_settings(&settings)?;
+        self.configure_auto_monitor(&settings);
         let mut ui = self.ui.lock();
         apply_settings_to_ui(&mut ui, &settings);
         ui.volc_credential_source = credential_source.as_str().into();
@@ -910,6 +1083,7 @@ impl AppState {
             Ok(message) => {
                 let mut ui = self.ui.lock();
                 if testing_saved_key {
+                    self.router.cloud_outcome(true);
                     ui.volc_credential_status = VolcCredentialStatus::Verified;
                 }
                 ui.status = message.clone();
@@ -918,6 +1092,7 @@ impl AppState {
             Err(message) => {
                 let mut ui = self.ui.lock();
                 if testing_saved_key {
+                    self.router.cloud_outcome(false);
                     ui.volc_credential_status = VolcCredentialStatus::Failed;
                 }
                 ui.status = message.clone();
@@ -1368,9 +1543,9 @@ impl AppState {
         Ok(result)
     }
 
-    async fn transcribe_history_record(
+    async fn transcribe_history_record<R: tauri::Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         record_id: &str,
         automatic: bool,
     ) -> Result<crate::history::HistoryRecord, String> {
@@ -1412,16 +1587,27 @@ impl AppState {
         if protected && settings.recognition_mode == Mode::Cloud {
             return Err("这条录音仅限本地转写，请先切换识别方式".into());
         }
-        let use_local = protected
-            || settings.recognition_mode == Mode::Local
-            || (settings.recognition_mode == Mode::Auto
-                && self.local_engine.ready()
-                && (settings.volc_api_key.trim().is_empty() || crate::local_asr::offline()));
-        if use_local && !self.local_engine.ready() {
+        // Protected recordings never consult the cloud, even under pressure.
+        let plan = if protected {
+            Plan {
+                route: Route::Local,
+                reason: None,
+            }
+        } else {
+            self.recognition_plan(&settings)
+        };
+        let use_local = plan.route == Route::Local;
+        if (use_local && !self.local_engine.ready())
+            || (plan.route == Route::RecordOnly && settings.recognition_mode == Mode::Local)
+        {
             return Err("请先下载离线模型".into());
         }
-        if !use_local && settings.volc_api_key.trim().is_empty() {
-            return Err("请配置豆包语音或下载离线模型".into());
+        if plan.route == Route::RecordOnly {
+            return Err(if plan.reason == Some(AutoReason::Offline) {
+                "网络不可用，联网后可重新转写".into()
+            } else {
+                "请配置豆包语音或下载离线模型".into()
+            });
         }
 
         {
@@ -1431,32 +1617,41 @@ impl AppState {
             }
         }
 
-        let mut recognition = record.recognition.clone();
-        if use_local {
-            let context = recognition.get_or_insert_with(|| RecognitionContext {
-                local_only: true,
-                local_result: true,
-                hotwords: Vec::new(),
+        let dictionary = crate::hotwords::load(&self.shared_data_dir);
+        let mut recognition = record
+            .recognition
+            .clone()
+            .unwrap_or_else(|| RecognitionContext {
+                local_only: false,
+                local_result: false,
+                auto_reason: None,
+                hotwords: crate::hotwords::recognition_words(&dictionary),
                 semantic_punctuation_enabled: settings.semantic_punctuation_enabled,
                 semantic_smoothing_enabled: settings.semantic_smoothing_enabled,
                 max_sentence_silence_ms: settings.max_sentence_silence_ms,
                 input_gain_db: settings.input_gain_db,
                 input_device_id: String::new(),
             });
-            context.local_result = true;
-            context.local_only |= settings.recognition_mode == Mode::Local;
+        recognition.local_result = use_local;
+        recognition.local_only |= settings.recognition_mode == Mode::Local;
+        if !protected {
+            recognition.auto_reason = plan.reason;
         }
-        let started = crate::history::update_recognition(
-            &self.shared_data_dir,
-            record_id,
-            RecognitionPatch {
-                text: None,
-                recognition: recognition.clone(),
-                recognition_status: "retrying".into(),
-                recognition_error: record.recognition_error.clone(),
-            },
-        );
-        if let Err(error) = started {
+        // Mark the selected path before decoding, including a later local takeover.
+        // An interrupted local retry must never rejoin the cloud queue.
+        let mark_retrying = |context: &RecognitionContext| {
+            crate::history::update_recognition(
+                &self.shared_data_dir,
+                record_id,
+                RecognitionPatch {
+                    text: None,
+                    recognition: Some(context.clone()),
+                    recognition_status: "retrying".into(),
+                    recognition_error: record.recognition_error.clone(),
+                },
+            )
+        };
+        if let Err(error) = mark_retrying(&recognition) {
             self.retrying_records.lock().remove(&record.id);
             return Err(error);
         }
@@ -1470,55 +1665,50 @@ impl AppState {
             }
         };
 
-        let dictionary = crate::hotwords::load(&self.shared_data_dir);
-        let hotwords = record
-            .recognition
-            .as_ref()
-            .map(|context| context.hotwords.clone())
-            .unwrap_or_else(|| crate::hotwords::recognition_words(&dictionary));
-        let punctuation = record
-            .recognition
-            .as_ref()
-            .map(|context| context.semantic_punctuation_enabled)
-            .unwrap_or(settings.semantic_punctuation_enabled);
-        let smoothing = record
-            .recognition
-            .as_ref()
-            .map(|context| context.semantic_smoothing_enabled)
-            .unwrap_or(settings.semantic_smoothing_enabled);
-        let silence = record
-            .recognition
-            .as_ref()
-            .map(|context| context.max_sentence_silence_ms)
-            .unwrap_or(settings.max_sentence_silence_ms);
+        let punctuation = recognition.semantic_punctuation_enabled;
         let replacement_rules = crate::hotwords::user_replacement_rules(&self.shared_data_dir);
-        let config = VolcAsrConfig {
-            api_key: settings.volc_api_key.clone(),
-            resource_id: settings.volc_resource_id.clone(),
-            boosting_table_id: settings.volc_boosting_table_id.clone(),
-        };
-
-        let result = if use_local {
+        let retry_local = || {
             let vocab = Vocabulary::new(
                 &self.shared_data_dir,
                 &dictionary,
                 &replacement_rules,
                 punctuation,
             );
-            self.local_engine.retry(vocab, &pcm, !automatic).await
+            self.local_engine.retry(vocab, &pcm, !automatic)
+        };
+        let result = if use_local {
+            retry_local().await
         } else {
-            crate::asr::transcribe_pcm(
+            let config = VolcAsrConfig {
+                api_key: settings.volc_api_key.clone(),
+                resource_id: settings.volc_resource_id.clone(),
+                boosting_table_id: settings.volc_boosting_table_id.clone(),
+            };
+            let cloud = crate::asr::transcribe_pcm(
                 config,
                 punctuation,
-                smoothing,
-                silence,
-                hotwords,
-                pcm,
+                recognition.semantic_smoothing_enabled,
+                recognition.max_sentence_silence_ms,
+                recognition.hotwords.clone(),
+                &pcm,
                 |_| {},
             )
-            .await
-            .map(|t| crate::hotwords::apply_replacements(&t, &replacement_rules))
-            .map_err(|error| format_volc_connection_error(&error.to_string()))
+            .await;
+            self.router.cloud_outcome(cloud.is_ok());
+            match cloud {
+                Ok(text) => Ok(crate::hotwords::apply_replacements(
+                    &text,
+                    &replacement_rules,
+                )),
+                Err(_) if settings.recognition_mode == Mode::Auto && self.local_engine.ready() => {
+                    recognition.take_over_locally(AutoReason::CloudInterrupted);
+                    match mark_retrying(&recognition) {
+                        Ok(_) => retry_local().await,
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(format_volc_connection_error(&error.to_string())),
+            }
         };
         let outcome = match result {
             Ok(final_text) => {
@@ -1532,7 +1722,7 @@ impl AppState {
                     record_id,
                     RecognitionPatch {
                         text: Some(final_text),
-                        recognition,
+                        recognition: Some(recognition),
                         recognition_status: recognition_status.into(),
                         recognition_error: String::new(),
                     },
@@ -1559,7 +1749,7 @@ impl AppState {
         match outcome {
             Ok(updated) => {
                 let mut ui = self.ui.lock();
-                if !use_local {
+                if !crate::history::local_record(&updated) {
                     ui.volc_credential_status = VolcCredentialStatus::Verified;
                 }
                 if ui.phase == "idle" && !updated.text.trim().is_empty() {
@@ -1575,9 +1765,9 @@ impl AppState {
         }
     }
 
-    fn finish_failed_retry(
+    fn finish_failed_retry<R: tauri::Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         record_id: &str,
         record: &crate::history::HistoryRecord,
         error: String,
@@ -1624,16 +1814,20 @@ impl AppState {
 
     async fn start(&self, app: AppHandle) -> Result<UiState, String> {
         let (stop_tx, mut stop_rx) = mpsc::channel::<SessionControl>(4);
-        let (session_id, settings) = {
+        let (session_id, settings, plan) = {
             let mut active = self.active.lock();
             if active.is_some() {
                 return Ok(self.snapshot());
             }
             self.monitor.lock().take();
             let settings = self.settings.lock().clone();
+            // Freeze the route before capture. An increase in load while speaking
+            // must never turn a take that started locally into a cloud upload.
+            let plan = self.prepare_take(&settings);
             // 只有成功占用麦克风的请求才能更新轮次，重复按键不能让当前会话失效。
             let mut ui = self.ui.lock();
             let id = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            self.pending_results.lock().start_next(id - 1, &mut ui);
             *active = Some(ActiveSession {
                 id,
                 stop_tx: stop_tx.clone(),
@@ -1650,30 +1844,17 @@ impl AppState {
             ui.using_input_device_fallback = false;
             ui.input_activity = InputActivity::default();
             ui.input_signal = InputSignal::Quiet;
-            ui.recognition_phase = if !settings
-                .recognition_mode
-                .cloud(!settings.volc_api_key.trim().is_empty())
-                && settings.recognition_mode.local(self.local_engine.ready())
-            {
-                self.local_engine.prewarm();
-                "local".into()
-            } else if settings.recognition_mode == Mode::Local
-                || settings.volc_api_key.trim().is_empty()
-            {
-                "unavailable".into()
-            } else {
-                "connecting".into()
-            };
+            ui.recognition_phase = plan.phase().into();
+            ui.auto_reason = plan.reason;
             ui.status = "等待音频输入…".into();
             ui.transcript.clear();
             ui.last_delivery_message.clear();
             ui.audio_level = 0.0;
-            ui.needs_copy_prompt = false;
             ui.recording_started_at_ms = 0;
             ui.silence_stop_at_ms = 0;
             ui.auto_stop_reason.clear();
             let _ = app.emit("jackvoice://state", ui.clone());
-            (id, settings)
+            (id, settings, plan)
         };
 
         // The recorder exists before CoreAudio starts. Once the first PCM frame
@@ -1785,8 +1966,10 @@ impl AppState {
                 format!("正在录音 · 正在连接{ASR_ENGINE_NAME}…")
             } else if ui.recognition_phase == "local" {
                 "正在录音 · 本地识别".into()
+            } else if plan.reason == Some(AutoReason::Offline) {
+                "正在本地录音 · 网络不可用".into()
             } else {
-                "正在本地录音 · 尚未配置实时识别".into()
+                "正在本地录音 · 实时识别不可用".into()
             };
             let _ = app.emit("jackvoice://state", ui.clone());
             (
@@ -1804,6 +1987,7 @@ impl AppState {
                 audio_rx,
                 control_rx: stop_rx,
                 settings: settings.clone(),
+                plan,
                 actual_input_device_id,
                 _busy: busy,
             },
@@ -1897,13 +2081,16 @@ impl AppState {
             let Some(released) = release_capture(&mut active, &mut ui, id, cancel, auto) else {
                 return;
             };
+            if released.hide {
+                self.pending_results.lock().promote(&mut ui);
+            }
             let _ = app.emit("jackvoice://level", 0.0_f32);
             let _ = app.emit("jackvoice://state", ui.clone());
             (released, epoch)
         };
         restore_output_mute(released.mute);
         if released.hide && still_the_latest_session(app, epoch) {
-            crate::overlay::hide_overlay(app);
+            sync_finished_overlay(app);
         }
     }
 }
@@ -1982,6 +2169,50 @@ async fn wait_for_microphone(
         } => result,
         _ = tokio::time::sleep(timeout) => Err("麦克风启动超时，请重试或切换麦克风。".into()),
     }
+}
+
+fn connect_failure_reason(error: &str) -> AutoReason {
+    if error.contains("超时") {
+        AutoReason::ConnectTimeout
+    } else {
+        AutoReason::ConnectFailed
+    }
+}
+
+fn stream_stalled(cloud_first: bool, last_voice_ms: u64, last_response_ms: u64) -> bool {
+    let limit = if cloud_first { 10_000 } else { 5_000 };
+    last_voice_ms.saturating_sub(last_response_ms) > limit
+}
+
+async fn finish_short_connection(
+    connecting: ConnectFuture,
+    backlog: &mut VecDeque<Vec<u8>>,
+    errors: mpsc::UnboundedSender<String>,
+    grace: Duration,
+) -> Result<mpsc::Sender<AsrCommand>, (AutoReason, String)> {
+    let session = tokio::time::timeout(grace, connecting)
+        .await
+        .map_err(|_| (AutoReason::ConnectTimeout, "连接豆包语音超时".into()))?
+        .map_err(|error| (connect_failure_reason(&error), error))?;
+    start_asr_sender(session, backlog, errors).ok_or_else(|| {
+        (
+            AutoReason::StreamBacklog,
+            "实时识别无法追赶连接前的录音".into(),
+        )
+    })
+}
+
+fn start_asr_sender(
+    session: RealtimeSession,
+    backlog: &mut VecDeque<Vec<u8>>,
+    errors: mpsc::UnboundedSender<String>,
+) -> Option<mpsc::Sender<AsrCommand>> {
+    let (tx, rx) = mpsc::channel(ASR_AUDIO_QUEUE_CAPACITY);
+    tokio::spawn(run_asr_sender(session, rx, errors));
+    for pcm in backlog.drain(..) {
+        tx.try_send(AsrCommand::Audio(pcm)).ok()?;
+    }
+    Some(tx)
 }
 
 async fn run_asr_sender(
@@ -2069,6 +2300,7 @@ fn set_silence_warning(app: &AppHandle, session_id: u64, stop_at_ms: u64) {
 
 fn mark_recognition_unavailable(app: &AppHandle, session_id: u64, message: &str) {
     if let Some(state) = app.try_state::<AppState>() {
+        state.router.cloud_outcome(false);
         let active = state.active.lock();
         let is_current = active
             .as_ref()
@@ -2094,6 +2326,7 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         mut audio_rx,
         mut control_rx,
         settings,
+        plan,
         actual_input_device_id,
         _busy,
     } = session;
@@ -2111,7 +2344,7 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         .unwrap_or_default();
     let local = app.try_state::<AppState>().and_then(|state| {
         let engine = state.local_engine.clone();
-        if !settings.recognition_mode.local(engine.ready()) {
+        if plan.route == Route::RecordOnly || !settings.recognition_mode.local(engine.ready()) {
             return None;
         }
         let file = recorder.open_reader().ok()?;
@@ -2132,22 +2365,15 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
             }
         }))
     });
-    let use_cloud = settings
-        .recognition_mode
-        .cloud(!settings.volc_api_key.trim().is_empty())
-        && !(local.is_some() && crate::local_asr::offline());
-    if !use_cloud
-        && local.is_some()
-        && !settings.volc_api_key.trim().is_empty()
-        && settings.recognition_mode == Mode::Auto
-    {
-        if let Some(state) = app.try_state::<AppState>() {
-            state.local_engine.prewarm();
-        }
-    }
-    let recognition_context = RecognitionContext {
+    let use_cloud = plan.route == Route::Cloud;
+    let cloud_first = settings.recognition_mode == Mode::Auto
+        && settings.auto_preference == AutoPreference::Cloud;
+    let mut interruption = AutoReason::CloudInterrupted;
+    let mut recognition_context = RecognitionContext {
         local_only: settings.recognition_mode == Mode::Local,
-        local_result: false,
+        // Mark a local start before any error, cancellation or retry can occur.
+        local_result: plan.route == Route::Local,
+        auto_reason: plan.reason,
         hotwords: hotwords.clone(),
         semantic_punctuation_enabled: punctuation,
         semantic_smoothing_enabled: smoothing,
@@ -2162,12 +2388,16 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
     let recording_started = Instant::now();
     let last_speech_ms = Arc::new(AtomicU64::new(0));
     let last_server_ms = Arc::new(AtomicU64::new(0));
-    let mut recognition_error = if use_cloud {
-        None
-    } else if settings.recognition_mode == Mode::Local {
-        Some("离线模型不可用".to_owned())
-    } else {
-        Some("尚未配置豆包语音 API Key".to_owned())
+    let mut recognition_error = match plan.route {
+        Route::Cloud => None,
+        Route::Local if local.is_some() => None,
+        _ if plan.route == Route::Local || settings.recognition_mode == Mode::Local => {
+            Some("离线模型不可用".to_owned())
+        }
+        Route::RecordOnly if plan.reason == Some(AutoReason::Offline) => {
+            Some("网络不可用，录音已保留".to_owned())
+        }
+        _ => Some("尚未配置豆包语音 API Key".to_owned()),
     };
     let mut connect_future: Option<ConnectFuture> = if use_cloud {
         let config = VolcAsrConfig {
@@ -2180,7 +2410,9 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         let replacement_rules_for_updates = replacement_rules.clone();
         let last_speech_for_updates = last_speech_ms.clone();
         let server_activity = last_server_ms.clone();
-        let connect_timeout = if local.is_some() {
+        let connect_timeout = if local.is_some() && cloud_first {
+            Duration::from_secs(5)
+        } else if local.is_some() {
             Duration::from_secs(3)
         } else {
             ASR_CONNECT_TIMEOUT
@@ -2255,14 +2487,17 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
     silence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut silence_warning_shown = false;
     let mut listening_local = false;
-    let mut waiting_to_warm = local.is_some() && use_cloud;
-    let warm_delay = tokio::time::sleep(Duration::from_secs(1));
-    tokio::pin!(warm_delay);
     let mut recent_voice_ms = 0;
 
     loop {
-        if !listening_local && recognition_error.is_some() {
+        if !listening_local && (!use_cloud || recognition_error.is_some()) {
             if let Some(local) = local.as_ref() {
+                if use_cloud {
+                    recognition_context.take_over_locally(interruption);
+                    if let Some(state) = app.try_state::<AppState>() {
+                        state.router.cloud_outcome(false);
+                    }
+                }
                 local.listen();
                 listening_local = true;
                 if let Some(state) = app.try_state::<AppState>() {
@@ -2270,6 +2505,7 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
                     if active.as_ref().is_some_and(|s| s.id == session_id) {
                         let mut ui = state.ui.lock();
                         ui.recognition_phase = "local".into();
+                        ui.auto_reason = recognition_context.auto_reason;
                         ui.status = "正在录音 · 本地识别".into();
                         let _ = app.emit("jackvoice://state", ui.clone());
                     }
@@ -2277,12 +2513,6 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
             }
         }
         tokio::select! {
-            _ = &mut warm_delay, if waiting_to_warm && connect_future.is_some() => {
-                waiting_to_warm = false;
-                if let Some(state) = app.try_state::<AppState>() {
-                    state.local_engine.prewarm();
-                }
-            }
             _ = &mut duration_limit => {
                 auto_stop = Some(AutoStop::DurationLimit);
                 if connect_future.is_some() && recognition_error.is_none() {
@@ -2293,8 +2523,9 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
             }
             _ = silence_tick.tick() => {
                 if local.is_some() && asr_tx.is_some()
-                    && recent_voice_ms > last_server_ms.load(Ordering::Relaxed) + 5000
+                    && stream_stalled(cloud_first, recent_voice_ms, last_server_ms.load(Ordering::Relaxed))
                 {
+                    interruption = AutoReason::StreamStalled;
                     recognition_error = Some("实时识别响应中断".into());
                     asr_tx = None;
                     last_speech_ms.store(recent_voice_ms, Ordering::Relaxed);
@@ -2349,10 +2580,6 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
                     None => {}
                     Some(SessionControl::RecordingFailed(error)) => local_error = Some(error),
                 }
-                if connect_future.is_some() && recognition_error.is_none() {
-                    recognition_error = Some("录音结束前实时识别尚未连接完成".into());
-                }
-                drop(connect_future.take());
                 break;
             }
             maybe_pcm = audio_rx.recv() => {
@@ -2360,10 +2587,6 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
                     if app.try_state::<AppState>().is_some_and(|state| state.is_active(session_id)) {
                         local_error = Some("麦克风录音线程意外结束".into());
                     }
-                    if connect_future.is_some() && recognition_error.is_none() {
-                        recognition_error = Some("录音结束前实时识别尚未连接完成".into());
-                    }
-                    drop(connect_future.take());
                     break;
                 };
                 match persist_local_pcm(
@@ -2395,6 +2618,7 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
 
                 if let Some(tx) = asr_tx.as_ref() {
                     if tx.try_send(AsrCommand::Audio(pcm)).is_err() {
+                        interruption = AutoReason::StreamBacklog;
                         let error = "实时识别发送缓冲区已满".to_string();
                         recognition_error = Some(error.clone());
                         asr_tx = None;
@@ -2403,6 +2627,7 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
                 } else if connect_future.is_some() {
                     connect_backlog_bytes = connect_backlog_bytes.saturating_add(pcm.len());
                     if connect_backlog_bytes > MAX_CONNECT_BACKLOG_BYTES {
+                        interruption = AutoReason::StreamBacklog;
                         let error = "实时识别连接过慢，已停止本次实时预览".to_string();
                         recognition_error = Some(error.clone());
                         connect_future = None;
@@ -2420,26 +2645,9 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
                 connect_future = None;
                 match connect_result {
                     Ok(session) => {
-                        let (command_tx, command_rx) = mpsc::channel(ASR_AUDIO_QUEUE_CAPACITY);
-                        tokio::spawn(run_asr_sender(
-                            session,
-                            command_rx,
-                            asr_error_tx.take().expect("ASR error sender is available"),
-                        ));
-                        let mut backlog_failed = false;
-                        while let Some(pcm) = connect_backlog.pop_front() {
-                            if command_tx.try_send(AsrCommand::Audio(pcm)).is_err() {
-                                backlog_failed = true;
-                                break;
-                            }
-                        }
                         connect_backlog_bytes = 0;
-                        if backlog_failed {
-                            let error = "实时识别无法追赶连接前的录音".to_string();
-                            recognition_error = Some(error.clone());
-                            if local.is_none() { mark_recognition_unavailable(&app, session_id, &error); }
-                        } else {
-                            asr_tx = Some(command_tx);
+                        if let Some(tx) = start_asr_sender(session, &mut connect_backlog, asr_error_tx.take().expect("pending connection")) {
+                            asr_tx = Some(tx);
                             last_server_ms.store(recording_started.elapsed().as_millis() as u64, Ordering::Relaxed);
                             if let Some(state) = app.try_state::<AppState>() {
                                 let active = state.active.lock();
@@ -2451,9 +2659,15 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
                                     let _ = app.emit("jackvoice://state", ui.clone());
                                 }
                             }
+                        } else {
+                            interruption = AutoReason::StreamBacklog;
+                            let error = "实时识别无法追赶连接前的录音".to_string();
+                            if local.is_none() { mark_recognition_unavailable(&app, session_id, &error); }
+                            recognition_error = Some(error);
                         }
                     }
                     Err(error) => {
+                        interruption = connect_failure_reason(&error);
                         recognition_error = Some(error.clone());
                         connect_backlog.clear();
                         connect_backlog_bytes = 0;
@@ -2518,10 +2732,13 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         }
         if let Some(tx) = asr_tx.as_ref() {
             if tx.try_send(AsrCommand::Audio(pcm)).is_err() {
+                interruption = AutoReason::StreamBacklog;
                 let error = "实时识别发送缓冲区已满".to_string();
                 recognition_error = Some(error);
                 asr_tx = None;
             }
+        } else if cloud_first && connect_future.is_some() {
+            connect_backlog.push_back(pcm);
         }
     }
 
@@ -2545,6 +2762,31 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
         .map(|audio| audio.duration_ms)
         .unwrap_or(duration_ms);
 
+    // Short takes often stop during the handshake. Keep the original connection
+    // alive briefly after closing the recorder and send the entire buffered take.
+    if let Some(connecting) = connect_future {
+        if !is_cancel && local_error.is_none() && recognition_error.is_none() {
+            if cloud_first {
+                match finish_short_connection(
+                    connecting,
+                    &mut connect_backlog,
+                    asr_error_tx.take().expect("pending connection"),
+                    Duration::from_millis(1500),
+                )
+                .await
+                {
+                    Ok(tx) => asr_tx = Some(tx),
+                    Err((reason, error)) => {
+                        interruption = reason;
+                        recognition_error = Some(error);
+                    }
+                }
+            } else {
+                recognition_error = Some("录音结束前实时识别尚未连接完成".into());
+            }
+        }
+    }
+
     // 此任务已不占用快捷键，继续持有 _busy 直到本轮历史和投递都处理完。
     finalize_and_report(
         &app,
@@ -2557,6 +2799,8 @@ async fn run_recording_session(app: AppHandle, session: RecordingSession) {
             saved_audio,
             local,
             recognition_context,
+            interruption,
+            cloud_first,
             replacement_rules,
             target,
             local_error,
@@ -2598,6 +2842,8 @@ struct FinalizeJob {
     saved_audio: Option<crate::history::AudioArtifact>,
     local: Option<LocalTake>,
     recognition_context: RecognitionContext,
+    interruption: AutoReason,
+    cloud_first: bool,
     replacement_rules: Vec<(String, String)>,
     /// 文字要落到哪里。必须在停表那一刻定格：收尾拖得久时用户很可能已经
     /// 换了应用，到投递时再读当前前台就会粘进错误的窗口。
@@ -2625,6 +2871,10 @@ async fn finish_asr(tx: mpsc::Sender<AsrCommand>, timeout: Duration) -> Result<S
     .map_err(|_| "实时识别收尾超时".to_string())?
 }
 
+fn would_drop_preview(preview: &str, result: &str) -> bool {
+    !preview.trim().is_empty() && result.trim().is_empty()
+}
+
 /// 一轮听写的完整收尾：等 ASR 最终结果 → 写历史 → 投递 → 报界面。
 ///
 /// 全程不碰 `active`，也不假定自己还是当前会话：录音已经结束，用户随时
@@ -2642,6 +2892,8 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
         saved_audio,
         local,
         mut recognition_context,
+        mut interruption,
+        cloud_first,
         replacement_rules,
         target,
         mut local_error,
@@ -2654,12 +2906,32 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
     let mut final_text = live_transcript;
     if local_error.is_none() && !is_cancel {
         if let Some(tx) = asr_tx {
-            let timeout = if local.is_some() {
+            // The transport can legitimately wait up to 6s for the final frame.
+            let timeout = if local.is_some() && cloud_first {
+                Duration::from_millis(6500)
+            } else if local.is_some() {
                 Duration::from_millis(2800)
             } else {
                 ASR_FINISH_TIMEOUT
             };
-            match finish_asr(tx, timeout).await {
+            let mut finished = finish_asr(tx, timeout).await;
+            if finished
+                .as_ref()
+                .is_ok_and(|t| would_drop_preview(&final_text, t))
+            {
+                interruption = AutoReason::EmptyCloudResult;
+                finished = Err("云端未返回有效终稿".into());
+            } else if let Err(error) = &finished {
+                interruption = if error.contains("超时") {
+                    AutoReason::FinishTimeout
+                } else {
+                    AutoReason::FinishFailed
+                };
+            }
+            if let Some(state) = app.try_state::<AppState>() {
+                state.router.cloud_outcome(finished.is_ok());
+            }
+            match finished {
                 Ok(text) => {
                     final_text = crate::hotwords::apply_replacements(&text, &replacement_rules);
                     recognition_error = None;
@@ -2668,11 +2940,17 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
             }
         }
         if let Some(local) = local {
-            if recognition_error.is_some() {
-                recognition_context.local_result = true;
+            if recognition_context.local_result || recognition_error.is_some() {
+                if !recognition_context.local_result {
+                    recognition_context.take_over_locally(interruption);
+                    publish_finalizing(app, session_id, "localFallback", Some(interruption), None);
+                }
                 // Never concatenate the cloud preview with the complete local decode.
                 // Each route returns here, before the single history/memo/paste gate.
                 match local.finish().await {
+                    Ok(text) if would_drop_preview(&final_text, &text) => {
+                        recognition_error = Some("本地未生成终稿，已保留预览".into());
+                    }
                     Ok(text) => {
                         final_text = text;
                         recognition_error = None;
@@ -2692,7 +2970,7 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
     let history_result = crate::history::append(
         &state.shared_data_dir,
         HistoryAppend {
-            id: record_id,
+            id: record_id.clone(),
             text: &final_text,
             duration_ms,
             audio: saved_audio,
@@ -2716,10 +2994,10 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
     }
 
     let mut delivery_result = None;
-    let mut needs_copy_prompt = false;
     let mut saved_to_memo = false;
     let has_text = !final_text.trim().is_empty();
-    let can_deliver = has_text && local_error.is_none() && recognition_error.is_none();
+    let can_deliver =
+        !is_cancel && has_text && local_error.is_none() && recognition_error.is_none();
 
     if can_deliver {
         // Pin means this take is a todo memo: file it and dismiss the capsule.
@@ -2733,79 +3011,82 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
     }
 
     if can_deliver && !saved_to_memo {
-        // 串行门必须一直握到粘贴结束：只做一次检查就放手的话，两轮收尾
-        // 仍会同时往同一个光标里塞文字。
-        let turn = {
-            let Some(state) = app.try_state::<AppState>() else {
-                return;
-            };
-            let gate = state.finish_gate.lock().await;
-            let turn = delivery_turn(&state, session_id);
-            match turn {
-                DeliveryTurn::Go
-                    if local_route
-                        && !same_input_app(
-                            target.as_ref().map(|a| a.pid),
-                            crate::overlay::current_input_target(app)
-                                .as_ref()
-                                .map(|a| a.pid),
-                        ) =>
-                {
-                    // A cold decode can complete well after the user moved elsewhere.
-                    needs_copy_prompt = true;
-                }
-                DeliveryTurn::Go if auto_stop.is_some() => {
-                    // 到点自动结束时人多半已经离开：不往任何窗口里粘贴，
-                    // 文字留在结果卡片和历史记录里，等他回来自己取。
-                    needs_copy_prompt = true;
-                }
-                DeliveryTurn::Go => {
-                    match deliver_finalized_text(app, session_id, &final_text, target.as_ref())
-                        .await
-                    {
-                        Some(delivery) => {
-                            needs_copy_prompt = !delivery.pasted;
-                            delivery_result = Some(delivery);
-                        }
-                        // 投递途中让位给了新一轮：文字已经进历史，界面归新一轮。
-                        None => needs_copy_prompt = false,
-                    }
-                }
-                DeliveryTurn::Held => {
-                    // 用户正在说下一轮：文字已经进历史，这次不抢他说话的光标。
-                    needs_copy_prompt = true;
-                }
-                DeliveryTurn::Superseded => {
-                    // 更新的轮次已经投递过，这一轮只留历史。
-                }
+        // Only the current take can post Cmd+V. A later take may have started
+        // while we were waiting for the previous clipboard transaction.
+        let _gate = state.finish_gate.lock().await;
+        if matches!(delivery_turn(&state, session_id), DeliveryTurn::Go)
+            && auto_stop.is_none()
+            && still_the_latest_session(app, session_id)
+        {
+            let current = crate::overlay::current_input_target(app);
+            let selected = target.as_ref().map(|a| a.pid);
+            let now = current.as_ref().map(|a| a.pid);
+            // A new foreground application after stop must never receive a
+            // delayed paste. Missing focus on a local decode is also unsafe.
+            if same_input_app(selected, now) || (!local_route && now.is_none()) {
+                delivery_result =
+                    deliver_finalized_text(app, session_id, &final_text, target.as_ref()).await;
             }
-            mark_delivered(&state, session_id);
-            drop(gate);
-            turn
-        };
-        if let DeliveryTurn::Superseded = turn {
-            needs_copy_prompt = false;
         }
+        mark_delivered(&state, session_id);
     } else if saved_to_memo {
-        if let Some(state) = app.try_state::<AppState>() {
-            mark_delivered(&state, session_id);
-        }
+        mark_delivered(&state, session_id);
     }
+
+    let delivery_status = if is_cancel || !has_text {
+        None
+    } else if saved_to_memo {
+        Some(DeliveryStatus::Memo)
+    } else if !can_deliver {
+        Some(DeliveryStatus::Preview)
+    } else if let Some(result) = &delivery_result {
+        Some(result.status)
+    } else if still_the_latest_session(app, session_id) {
+        Some(DeliveryStatus::Manual)
+    } else {
+        Some(DeliveryStatus::Interrupted)
+    };
 
     report_finalize(
         app,
         FinalizeReport {
             session_id,
+            record_id: record_id.clone(),
+            delivery_status,
             final_text,
             local_error,
             recognition_error,
             delivery_result,
-            needs_copy_prompt,
             saved_to_memo,
             is_cancel,
             auto_stop,
         },
     );
+    if let Some(status) = delivery_status {
+        state.record_delivery(app, &record_id, status);
+    }
+}
+
+fn publish_finalizing(
+    app: &AppHandle,
+    id: u64,
+    phase: &str,
+    reason: Option<AutoReason>,
+    text: Option<&str>,
+) {
+    let state = app.state::<AppState>();
+    let mut ui = state.ui.lock();
+    if state.session_epoch.load(Ordering::SeqCst) != id || ui.phase != "finalizing" {
+        return;
+    }
+    ui.recognition_phase = phase.into();
+    if let Some(reason) = reason {
+        ui.auto_reason = Some(reason);
+    }
+    if let Some(text) = text {
+        ui.transcript = text.into();
+    }
+    let _ = app.emit("jackvoice://state", ui.clone());
 }
 
 fn same_input_app(target: Option<i32>, now: Option<i32>) -> bool {
@@ -2815,8 +3096,7 @@ fn same_input_app(target: Option<i32>, now: Option<i32>) -> bool {
 /// 实际把文字送进目标应用。调用方已经确认过「轮到这一轮了」。
 ///
 /// 返回 `None` 表示中途让给了新一轮：投递要花上一两秒，这期间用户完全可能
-/// 已经按下 Option+Space 开始说话，而投递链路第一步就是收起胶囊——继续跑
-/// 会把新一轮的胶囊藏掉，粘贴也会插进他此刻正在说的那句话里。
+/// 已经按下 Option+Space 开始说话。上一条留作手动恢复，不再自动发送。
 async fn deliver_finalized_text(
     app: &AppHandle,
     session_id: u64,
@@ -2832,7 +3112,9 @@ async fn deliver_finalized_text(
     }
     let reactivate_target = delivery::needs_reactivation(target, current_target.as_ref());
     crate::overlay::set_remembered_frontmost_app(target.cloned());
-    crate::overlay::hide_overlay_for_delivery(app, reactivate_target);
+    // Keep the capsule visible until the paste has been verified. In particular,
+    // do not hide a new take that starts while waiting for the shortcut release.
+    publish_finalizing(app, session_id, "inserting", None, Some(text));
     // 目标本来就是前台时不要再激活：NSRunningApplication 的激活会重新
     // 排列该应用的窗口，多窗口应用里带光标的窗口会被顶掉。
     if reactivate_target {
@@ -2843,7 +3125,7 @@ async fn deliver_finalized_text(
     // Keep a short delay so physical Option/Space keys have time to be
     // released; deliver_text waits for modifiers as well.
     tokio::time::sleep(Duration::from_millis(120)).await;
-    // 收起胶囊、激活目标、等修饰键都要时间；真正按键之前再确认一次，
+    // 激活目标、等修饰键都要时间；真正按键之前再确认一次，
     // 别把上一轮的话打进新一轮正在录的那句话里。
     if !still_the_latest_session(app, session_id) {
         return None;
@@ -2859,13 +3141,9 @@ async fn deliver_finalized_text(
     }
     let app_for_check = app.clone();
     Some(
-        delivery::deliver_text_if_current(
-            app,
-            text,
-            probe,
-            target.map(|target| target.pid),
-            move || still_the_latest_session(&app_for_check, session_id),
-        )
+        delivery::deliver_text_if_current(app, text, probe, target, move || {
+            still_the_latest_session(&app_for_check, session_id)
+        })
         .await,
     )
 }
@@ -2884,7 +3162,7 @@ enum DeliveryTurn {
     Go,
     /// 用户已经在说下一轮，这次不插队：文字留给胶囊上的结果卡片。
     Held,
-    /// 更新的轮次已经投递过，这一轮只留历史。
+    /// 更新的轮次已经投递过，旧结果只能手动恢复。
     Superseded,
 }
 
@@ -2902,7 +3180,7 @@ fn delivery_turn(state: &AppState, session_id: u64) -> DeliveryTurn {
 
 /// `delivery_turn` 的判定本体，抽出来便于单独验证。
 ///
-/// - 更新的轮次已经落地：这一轮只留历史，不然文字会以说话的反顺序出现。
+/// - 更新的轮次已经落地：禁止自动插入上一条，避免打乱文字顺序。
 /// - 用户正在说下一轮：这次不抢他的光标，文字停在结果卡片上等他点。
 fn decide_delivery_turn(
     last_delivered: u64,
@@ -2949,8 +3227,7 @@ enum FinishedOverlay {
     ShowError,
     /// 有文字没送到（没插进去、或自动结束不粘贴）：留结果卡片等人取。
     ShowResult,
-    /// 这一轮没有要人处理的事：已粘贴、已收入待办、一句没说、识别没成但
-    /// 录音和文字都进了历史。胶囊挂着只剩一个「待命」和一颗点了也没用的 ✓。
+    /// 已插入、已收入待办、用户取消或没有语音时收起。
     Hide,
 }
 
@@ -2976,11 +3253,12 @@ fn finished_overlay(
 /// 一轮收尾的结论，交给 `report_finalize` 写回界面。
 struct FinalizeReport {
     session_id: u64,
+    record_id: String,
+    delivery_status: Option<DeliveryStatus>,
     final_text: String,
     local_error: Option<String>,
     recognition_error: Option<String>,
     delivery_result: Option<DeliveryResult>,
-    needs_copy_prompt: bool,
     saved_to_memo: bool,
     is_cancel: bool,
     auto_stop: Option<AutoStop>,
@@ -2998,43 +3276,57 @@ fn report_finalize(app: &AppHandle, report: FinalizeReport) {
     };
     let FinalizeReport {
         session_id,
+        record_id,
+        delivery_status,
         final_text,
         local_error,
         recognition_error,
         delivery_result,
-        needs_copy_prompt,
         saved_to_memo,
         is_cancel,
         auto_stop,
     } = report;
 
-    // 用户已经开了新一轮：这一轮的收尾只落历史，界面归新一轮所有。
-    // 投递结果也不往胶囊上发：胶囊此刻显示的是新一轮，旧一轮的「已插入 /
-    // 未插入」会把它收起或换成结果卡片。文字已经在历史记录里。
     let active = state.active.lock();
+    let mut ui = state.ui.lock();
+    let mut pending = state.pending_results.lock();
     if !owns_ui(
         state.session_epoch.load(Ordering::SeqCst),
         active.is_some(),
         session_id,
     ) {
-        eprintln!("[session] 第 {session_id} 轮收尾晚于新一轮结束，结果已写入历史");
+        pending.finish_interrupted(session_id, record_id, final_text, delivery_status);
+        if pending.promote(&mut ui) {
+            let _ = app.emit("jackvoice://state", ui.clone());
+            drop(pending);
+            drop(ui);
+            drop(active);
+            sync_finished_overlay(app);
+        }
         return;
     }
-
-    let mut ui = state.ui.lock();
+    // Stop already dismissed the cancelled take and may have restored an older card.
+    if is_cancel {
+        return;
+    }
+    let has_text = !final_text.trim().is_empty();
+    let prompt = has_text && needs_result_card(delivery_status);
     ui.audio_level = 0.0;
-    ui.transcript = final_text.clone();
-    ui.needs_copy_prompt = needs_copy_prompt;
+    ui.transcript = final_text;
+    ui.needs_copy_prompt = prompt;
+    ui.result_id = prompt.then_some(record_id);
+    ui.result_status = delivery_status;
     ui.recognition_phase = "idle".into();
     if let Some(error) = local_error {
-        ui.phase = "error".into();
+        ui.phase = if prompt { "idle" } else { "error" }.into();
         ui.status = error;
+    } else if !has_text && recognition_error.is_some() {
+        ui.phase = "error".into();
+        ui.status = "识别未完成，录音已保存".into();
     } else {
         ui.phase = "idle".into();
         let auto_label = auto_stop.map(AutoStop::describe);
-        ui.status = if is_cancel {
-            "已取消文字处理，本地录音已保存。".into()
-        } else if let Some(error) = recognition_error {
+        ui.status = if let Some(error) = recognition_error {
             match auto_label {
                 Some(label) => {
                     format!("{label}；本地录音已保存；实时识别未完成：{error}")
@@ -3062,36 +3354,69 @@ fn report_finalize(app: &AppHandle, report: FinalizeReport) {
         ui.last_delivery_message = "已收入待办事项，未粘贴。".into();
     } else if let Some(delivery) = delivery_result.as_ref() {
         ui.last_delivery_message = delivery.message.clone();
-    } else if auto_stop.is_some() && needs_copy_prompt {
+    } else if auto_stop.is_some() && prompt {
         ui.last_delivery_message = "已自动结束，未粘贴。".into();
     }
+    pending.promote(&mut ui);
     let phase_is_error = ui.phase == "error";
     let _ = app.emit("jackvoice://state", ui.clone());
+    drop(pending);
     drop(ui);
     drop(active);
+    sync_finished_overlay(app);
+    if phase_is_error {
+        schedule_error_overlay_hide(app, session_id);
+    }
+}
 
-    if !still_the_latest_session(app, session_id) {
-        return;
-    }
-    match finished_overlay(
-        phase_is_error,
-        needs_copy_prompt,
-        !final_text.trim().is_empty(),
-    ) {
-        FinishedOverlay::ShowError => {
-            crate::overlay::show_overlay(app);
-            schedule_error_overlay_hide(app, session_id);
+fn needs_result_card(status: Option<DeliveryStatus>) -> bool {
+    matches!(
+        status,
+        Some(
+            DeliveryStatus::Unconfirmed
+                | DeliveryStatus::Preview
+                | DeliveryStatus::Manual
+                | DeliveryStatus::Interrupted
+        )
+    )
+}
+
+fn is_prompt(ui: &UiState, id: &str) -> bool {
+    ui.phase == "idle"
+        && ui.needs_copy_prompt
+        && ui.result_id.as_deref() == Some(id)
+        && !ui.transcript.trim().is_empty()
+}
+
+/// Re-read the current state on the window thread. A delayed hide must not
+/// dismiss a newer recording or a result restored from the pending queue.
+fn sync_finished_overlay(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = handle.state::<AppState>();
+        let action = {
+            let ui = state.ui.lock();
+            if !matches!(ui.phase.as_str(), "idle" | "error") {
+                return;
+            }
+            finished_overlay(
+                ui.phase == "error",
+                ui.needs_copy_prompt,
+                !ui.transcript.trim().is_empty(),
+            )
+        };
+        match action {
+            FinishedOverlay::ShowError | FinishedOverlay::ShowResult => {
+                crate::overlay::ensure_result_visible(&handle)
+            }
+            FinishedOverlay::Hide => crate::overlay::hide_overlay(&handle),
         }
-        FinishedOverlay::ShowResult => crate::overlay::show_overlay(app),
-        FinishedOverlay::Hide => crate::overlay::hide_overlay(app),
-    }
-    if let Some(delivery) = delivery_result {
-        let _ = app.emit("jackvoice://delivery", delivery);
-    }
+    });
 }
 
 fn apply_settings_to_ui(ui: &mut UiState, settings: &AppSettings) {
     ui.recognition_mode = settings.recognition_mode;
+    ui.auto_preference = settings.auto_preference;
     let previously_had_key = ui.has_volc_api_key;
     ui.has_volc_api_key = !settings.volc_api_key.trim().is_empty();
     if !ui.has_volc_api_key {
@@ -3435,13 +3760,16 @@ fn schedule_error_overlay_hide(app: &AppHandle, epoch: u64) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(6)).await;
         if let Some(state) = app.try_state::<AppState>() {
-            let should_hide = {
-                let ui = state.ui.lock();
-                state.session_epoch.load(Ordering::SeqCst) == epoch && ui.phase == "error"
-            };
-            if should_hide {
-                crate::overlay::hide_overlay(&app);
+            let mut ui = state.ui.lock();
+            if state.session_epoch.load(Ordering::SeqCst) != epoch || ui.phase != "error" {
+                return;
             }
+            ui.phase = "idle".into();
+            ui.recognition_phase = "idle".into();
+            state.pending_results.lock().promote(&mut ui);
+            let _ = app.emit("jackvoice://state", ui.clone());
+            drop(ui);
+            sync_finished_overlay(&app);
         }
     });
 }
@@ -3452,6 +3780,302 @@ pub type SharedDelivery = DeliveryResult;
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[test]
+    fn cloud_first_tolerates_a_pause_in_responses_but_not_an_indefinite_stall() {
+        assert!(stream_stalled(false, 6100, 1000));
+        assert!(!stream_stalled(true, 6100, 1000));
+        assert!(stream_stalled(true, 11001, 1000));
+        assert!(!stream_stalled(true, 12000, 13000));
+    }
+
+    #[tokio::test]
+    async fn stop_during_handshake_preserves_the_buffer_and_tail_in_order() {
+        use crate::asr::volc_protocol_tests::{server_response_frame, test_pair};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let (client, mut server) = test_pair(|_| {}).await;
+        let (errors, _rx) = mpsc::unbounded_channel();
+        let mut frames = VecDeque::from([vec![1, 2], vec![3, 4]]);
+        let tx = finish_short_connection(
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(client)
+            }),
+            &mut frames,
+            errors,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(frames.is_empty());
+        let response = tokio::spawn(async move {
+            for chunk in [[1, 2], [3, 4]] {
+                let packet = server.next().await.unwrap().unwrap().into_data();
+                assert_eq!(&packet[8..], &chunk);
+            }
+            let end = server.next().await.unwrap().unwrap().into_data();
+            assert_eq!(end[1] & 15, 2);
+            server
+                .send(Message::Binary(
+                    server_response_frame(3, -1, br#"{"result":{"text":"complete"}}"#).into(),
+                ))
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            finish_asr(tx, Duration::from_secs(2)).await.unwrap(),
+            "complete"
+        );
+        response.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn short_connection_deadline_and_rejection_have_distinct_fallback_reasons() {
+        let (errors, _rx) = mpsc::unbounded_channel();
+        let mut frames = VecDeque::from([vec![1, 2]]);
+        let (reason, _) = finish_short_connection(
+            Box::pin(std::future::pending()),
+            &mut frames,
+            errors.clone(),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(reason, AutoReason::ConnectTimeout);
+        let (reason, _) = finish_short_connection(
+            Box::pin(async { Err("服务暂不可用".into()) }),
+            &mut frames,
+            errors,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(reason, AutoReason::ConnectFailed);
+        assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn confirmed_and_sent_pastes_hide_the_card_but_missing_feedback_preserves_it() {
+        for status in [DeliveryStatus::Inserted, DeliveryStatus::PasteSent] {
+            assert_eq!(
+                finished_overlay(false, needs_result_card(Some(status)), true),
+                FinishedOverlay::Hide
+            );
+        }
+        for status in [
+            DeliveryStatus::Unconfirmed,
+            DeliveryStatus::Interrupted,
+            DeliveryStatus::Manual,
+            DeliveryStatus::Preview,
+        ] {
+            assert_eq!(
+                finished_overlay(false, needs_result_card(Some(status)), true),
+                FinishedOverlay::ShowResult
+            );
+        }
+    }
+
+    #[test]
+    fn rapid_restart_and_cancel_restore_the_first_unconfirmed_take() {
+        let mut queue = PendingResults::default();
+        let mut ui = UiState {
+            phase: "finalizing".into(),
+            ..UiState::default()
+        };
+        queue.start_next(1, &mut ui);
+        ui.phase = "recording".into();
+        ui.transcript = "下一轮".into();
+        queue.finish_interrupted(
+            1,
+            "first".into(),
+            "上一条文字".into(),
+            Some(DeliveryStatus::Interrupted),
+        );
+        assert!(!queue.promote(&mut ui));
+        assert_eq!(ui.transcript, "下一轮");
+        let (mut active, _rx) = session(2, true);
+        assert!(
+            release_capture(&mut active, &mut ui, 2, true, None)
+                .unwrap()
+                .hide
+        );
+        assert!(queue.promote(&mut ui));
+        assert!(is_prompt(&ui, "first"));
+        assert!(!is_prompt(&ui, "other"));
+        assert_eq!(ui.result_status, Some(DeliveryStatus::Interrupted));
+        assert_eq!(ui.transcript, "上一条文字");
+        assert_eq!(
+            finished_overlay(false, ui.needs_copy_prompt, true),
+            FinishedOverlay::ShowResult
+        );
+        assert!(!queue.promote(&mut ui));
+        queue.start_next(2, &mut ui);
+        assert!(!is_prompt(&ui, "first"));
+    }
+
+    #[test]
+    fn late_callbacks_never_resurrect_cancelled_pasted_or_pinned_takes() {
+        let mut queue = PendingResults::default();
+        let mut ui = UiState::default();
+        for outcome in [
+            None,
+            Some(DeliveryStatus::Inserted),
+            Some(DeliveryStatus::PasteSent),
+            Some(DeliveryStatus::Memo),
+        ] {
+            ui.phase = "finalizing".into();
+            queue.start_next(1, &mut ui);
+            ui.phase = "idle".into();
+            queue.finish_interrupted(1, "a".into(), "旧文字".into(), outcome);
+            assert!(!queue.promote(&mut ui));
+            assert!(queue.interrupted.is_empty());
+        }
+        queue.finish_interrupted(
+            3,
+            "cancelled".into(),
+            "已取消".into(),
+            Some(DeliveryStatus::Interrupted),
+        );
+        assert!(!queue.promote(&mut ui));
+    }
+
+    #[test]
+    fn a_pending_preview_cannot_overwrite_a_newer_result_card() {
+        let mut queue = PendingResults::default();
+        let mut ui = UiState {
+            phase: "finalizing".into(),
+            ..UiState::default()
+        };
+        queue.start_next(4, &mut ui);
+        ui.phase = "idle".into();
+        ui.result_id = Some("current".into());
+        ui.needs_copy_prompt = true;
+        ui.transcript = "新文字".into();
+        queue.finish_interrupted(
+            4,
+            "older".into(),
+            "预览".into(),
+            Some(DeliveryStatus::Preview),
+        );
+        assert!(!queue.promote(&mut ui));
+        assert!(is_prompt(&ui, "current"));
+        ui.needs_copy_prompt = false;
+        assert!(queue.promote(&mut ui));
+        assert!(is_prompt(&ui, "older"));
+        assert_eq!(ui.result_status, Some(DeliveryStatus::Preview));
+        assert!(!is_prompt(&ui, "current"));
+    }
+
+    #[test]
+    fn empty_finals_never_erase_a_nonempty_preview() {
+        assert!(would_drop_preview("还在说话", "  "));
+        assert!(!would_drop_preview("", ""));
+        assert!(!would_drop_preview("预览", "终稿"));
+        assert_eq!(
+            connect_failure_reason("连接豆包语音超时"),
+            AutoReason::ConnectTimeout
+        );
+        assert_eq!(
+            connect_failure_reason("连接失败"),
+            AutoReason::ConnectFailed
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local ASR bundle, pinned model and PCM16 test fixture under JACKVOICE_QA_ROOT"]
+    async fn cloud_first_retry_falls_back_and_protects_the_recording() {
+        let root = PathBuf::from(std::env::var_os("JACKVOICE_QA_ROOT").unwrap());
+        assert!(root.join(".qa").is_file());
+        let dev = CredentialMode::Development;
+        crate::credentials::save_volc_api_key(dev, &root, "mock-key").unwrap();
+        let state = AppState::new(root.clone(), root.clone(), root.clone(), dev).unwrap();
+        assert!(state.local_engine.ready());
+        state
+            .set_recognition_mode(Mode::Auto, Some(AutoPreference::Cloud))
+            .unwrap();
+        // Invalid header values fail locally, before any WebSocket can be opened.
+        state.settings.lock().volc_api_key = "invalid\nheader".into();
+        assert_eq!(
+            state.recognition_plan(&state.settings.lock()).reason,
+            Some(AutoReason::CloudPreferred)
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut recorder = AudioRecorder::create(&root, &id).unwrap();
+        recorder
+            .write_pcm(&std::fs::read(root.join("test.raw")).unwrap())
+            .unwrap();
+        let audio = recorder.finish().unwrap();
+        crate::history::append(
+            &root,
+            HistoryAppend {
+                id: id.clone(),
+                text: "",
+                duration_ms: audio.duration_ms,
+                audio: Some(audio),
+                recognition: None,
+                recording_error: None,
+                recognition_error: Some("连接中断".into()),
+            },
+        )
+        .unwrap();
+        let app = tauri::test::mock_app();
+        let retry = || state.transcribe_history_record(app.handle(), &id, false);
+        let updated = retry().await.unwrap();
+        assert!(!updated.text.is_empty());
+        assert!(crate::history::local_record(&updated));
+        assert_eq!(
+            updated.recognition.unwrap().auto_reason,
+            Some(AutoReason::CloudInterrupted)
+        );
+        assert_eq!(
+            state.recognition_plan(&state.settings.lock()).reason,
+            Some(AutoReason::CloudPreferred)
+        );
+        state.router.cloud_outcome(true);
+        assert_eq!(retry().await.unwrap().text, updated.text);
+        assert_eq!(
+            state.recognition_plan(&state.settings.lock()).reason,
+            Some(AutoReason::CloudPreferred)
+        );
+        state.local_engine.shutdown().await;
+    }
+
+    #[test]
+    fn automatic_preference_survives_mode_changes_and_restart_but_is_locked_during_work() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dev = CredentialMode::Development;
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::credentials::save_volc_api_key(dev, &dir, "mock-key").unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"recognitionMode":"cloud"}"#).unwrap();
+        let load = || AppState::new(dir.clone(), dir.clone(), dir.clone(), dev).unwrap();
+        let state = load();
+        assert_eq!(state.snapshot().recognition_mode, Mode::Cloud);
+        assert_eq!(state.snapshot().auto_preference, AutoPreference::Local);
+        let ui = state
+            .set_recognition_mode(Mode::Auto, Some(AutoPreference::Cloud))
+            .unwrap();
+        let json = serde_json::to_value(ui).unwrap();
+        assert_eq!(json["recognitionMode"], "auto");
+        assert_eq!(json["autoPreference"], "cloud");
+        state.set_recognition_mode(Mode::Cloud, None).unwrap();
+        drop(state);
+
+        let state = load();
+        let ui = state.set_recognition_mode(Mode::Auto, None).unwrap();
+        assert_eq!(ui.auto_preference, AutoPreference::Cloud);
+        let change = || state.set_recognition_mode(Mode::Auto, Some(AutoPreference::Local));
+        let retry = state.retry_gate.try_lock().unwrap();
+        assert!(change().is_err());
+        drop(retry);
+        let busy = TakeGuard::new(&state.takes_in_flight);
+        assert!(change().is_err());
+        drop(busy);
+        assert_eq!(load().snapshot().auto_preference, AutoPreference::Cloud);
+        assert_eq!(change().unwrap().auto_preference, AutoPreference::Local);
+        assert_eq!(load().snapshot().auto_preference, AutoPreference::Local);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn session(
         id: u64,
@@ -4081,6 +4705,7 @@ mod volc_connection_error_tests {
             recognition: None,
             recording_error: String::new(),
             recognition_status: "completed".into(),
+            delivery_status: None,
             recognition_error: String::new(),
         };
         // 就算已经有完整文字，也允许手动重新转写
