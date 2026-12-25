@@ -12,6 +12,7 @@ export function inputSignalNotice(phase: string, signal?: InputSignal): string |
 type InputStatus = {
   phase: string;
   recognitionPhase: string;
+  autoReason?: string;
   inputSignal?: InputSignal;
   openingInputDeviceName?: string;
   selectedInputDeviceName?: string;
@@ -19,6 +20,24 @@ type InputStatus = {
   usingInputDeviceFallback?: boolean;
   sessionPinned?: boolean;
 };
+
+const localReasons: Record<string, string> = {
+  offline: "离线 · 本地听写",
+  noKey: "未连接豆包 · 本地听写",
+  recentCloudFailure: "云端暂不可用 · 本地听写",
+  connectTimeout: "连接超时 · 已转本地",
+  connectFailed: "连接失败 · 已转本地",
+  streamStalled: "响应超时 · 已转本地",
+  streamBacklog: "发送延迟 · 已转本地",
+  cloudInterrupted: "云端中断 · 已转本地",
+};
+
+export function resultLabel(status?: string): string {
+  if (status === "interrupted") return "上一条 · 未确认插入";
+  if (status === "preview") return "仅保留预览 · 未插入";
+  if (status === "manual") return "输入位置已变 · 未插入";
+  return "未确认插入";
+}
 
 /** 在现有状态行显示本轮的输入，首选项不能代替实际收到音频的设备。 */
 export function inputStatusLabel(state: InputStatus, countdown?: string | null): string | null {
@@ -39,7 +58,9 @@ export function inputStatusLabel(state: InputStatus, countdown?: string | null):
   }
   const channel = state.recognitionPhase === "local" ? "本地"
     : state.recognitionPhase === "streaming" ? "云端" : "";
-  const status = warning ?? countdown ?? (
+  const reason = state.recognitionPhase === "local" && state.autoReason
+    ? localReasons[state.autoReason] : null;
+  const status = warning ?? countdown ?? reason ?? (
     state.sessionPinned ? channel + "听写到待办"
       : state.phase === "connecting" || state.recognitionPhase === "connecting" ? "录音中 · 连接中"
       : channel ? channel + "听写" : "本地录音中"

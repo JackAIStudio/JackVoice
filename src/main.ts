@@ -25,11 +25,28 @@ const autoReasons = {
   memoryPressure: "系统内存压力较高",
   gpuBusy: "GPU 持续繁忙",
   cpuBusy: "CPU 持续繁忙",
-  cloudInterrupted: "云端未完成，已转本地",
+  cloudInterrupted: "云端中断，已转本地",
+  connectTimeout: "连接豆包超时，已转本地",
+  connectFailed: "连接豆包失败，已转本地",
+  streamStalled: "云端响应超时，已转本地",
+  streamBacklog: "音频发送积压，已转本地",
+  finishTimeout: "等待云端终稿超时，已转本地",
+  finishFailed: "云端未完成收尾，已转本地",
+  emptyCloudResult: "云端终稿为空，已转本地",
+};
+const deliveryLabels = {
+  inserted: "已插入",
+  unconfirmed: "未确认插入",
+  interrupted: "下一轮已开始，未自动插入",
+  manual: "未自动插入",
+  preview: "仅保留预览，未自动插入",
+  memo: "已收入待办",
+  copied: "已复制",
 };
 type ModelStatus = { supported: boolean; installed: boolean; downloading: boolean; bytes: number; total: number };
 type UiState = {
   recognitionMode: RecognitionMode;
+  autoReason?: keyof typeof autoReasons;
   autoPreference: AutoPreference;
   phase: string;
   recognitionPhase: string;
@@ -154,6 +171,7 @@ type HistoryRecord = {
     inputGainDb: number;
     inputDeviceId: string;
   };
+  deliveryStatus?: keyof typeof deliveryLabels;
   recognitionStatus?: "completed" | "noSpeech" | "failed" | "localFailed" | "retrying";
   recognitionError?: string;
   recordingError?: string;
@@ -1310,6 +1328,9 @@ function renderHistoryDetail(record: HistoryRecord) {
   if (recognition?.autoReason && autoReasons[recognition.autoReason]) {
     addInfo("自动选择", autoReasons[recognition.autoReason]);
   }
+  if (record.deliveryStatus && deliveryLabels[record.deliveryStatus]) {
+    addInfo("听写结束时", deliveryLabels[record.deliveryStatus]);
+  }
   addInfo("文字", `${record.charCount} 字`);
   if (record.audio && !record.audioMissing) {
     addInfo(
@@ -1949,7 +1970,7 @@ function autoPreferenceHint(preference: AutoPreference, installed: boolean, hasK
     ? "当前使用豆包，下载离线模型后可在断网时接管"
     : "当前使用豆包，下载离线模型后优先使用本地";
   return preference === "cloud"
-    ? "使用豆包，断网或识别失败时转为本地"
+    ? "每次优先使用豆包，断网或识别失败时转为本地"
     : "使用本地识别，电脑繁忙时使用豆包";
 }
 

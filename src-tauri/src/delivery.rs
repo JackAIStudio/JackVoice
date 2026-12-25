@@ -98,17 +98,65 @@ const GENERIC_CONTAINER_ROLES: &[&str] = &[
     "AXLayoutItem",
 ];
 
-/// 把文字投递到 `target_pid` 指向的应用（`None` 表示只按当前前台应用处理）。
-///
-/// 顺序很重要：先等用户松开 Option/Space，再确认目标应用真的回到前台，
-/// 最后才写剪贴板并合成 Cmd+V。任何一个环节提前，按键都会落到错误的应用。
-pub async fn deliver_text_to<R: Runtime>(
-    app: &AppHandle<R>,
-    text: &str,
-    probe: InsertionProbe,
-    target_pid: Option<i32>,
-) -> DeliveryResult {
-    deliver_text_if_current(app, text, probe, target_pid, || true).await
+impl DeliveryResult {
+    pub fn not_inserted(message: &str) -> Self {
+        Self {
+            pasted: false,
+            copied: false,
+            message: message.into(),
+        }
+    }
+}
+
+/// macOS can service a pasteboard read for another process, or for an editor
+/// that discards the paste. Only compare numeric input metadata. Never read
+/// the contents of the target field.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputMarker {
+    field: usize,
+    selection: Option<(usize, usize)>,
+    characters: Option<usize>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn insertion_observed(before: Option<InputMarker>, after: Option<InputMarker>, text: &str) -> bool {
+    let (Some(start), Some(end)) = (before, after) else {
+        return false;
+    };
+    if start.field != end.field || text.is_empty() {
+        return false;
+    }
+    let expected = text.encode_utf16().count();
+    let replaced = start.selection.map_or(0, |(_, n)| n);
+    let moved = match (start.selection, end.selection) {
+        (Some((pos, _)), Some((cursor, 0))) => pos.checked_add(expected) == Some(cursor),
+        _ => false,
+    };
+    match (start.characters, end.characters) {
+        (Some(old), Some(new)) if old != new => {
+            old.checked_sub(replaced)
+                .and_then(|n| n.checked_add(expected))
+                == Some(new)
+        }
+        (Some(_), Some(_)) => moved && replaced == expected,
+        _ => moved,
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn input_marker(target: Option<i32>) -> Option<InputMarker> {
+    let pid = target?;
+    if crate::overlay::frontmost_pid() != Some(pid) {
+        return None;
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_millis(180),
+        tokio::task::spawn_blocking(move || macos_ax::input_marker(pid)),
+    )
+    .await
+    .ok()?
+    .ok()?
 }
 
 /// 自动投递在等按键松开或剪贴板准备好时可能已开启新一轮。
@@ -138,7 +186,9 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
         };
     }
 
-    wait_for_shortcut_modifiers_released(MODIFIER_RELEASE_TIMEOUT).await;
+    if !wait_for_shortcut_modifiers_released(MODIFIER_RELEASE_TIMEOUT).await {
+        return DeliveryResult::not_inserted("快捷键尚未松开，未自动插入");
+    }
     if let Some(pid) = target_pid {
         if !wait_until_frontmost(pid, FRONTMOST_TIMEOUT).await {
             // 目标应用没有回到前台时粘贴必然落到别处，宁可让用户手动重试。
@@ -167,6 +217,11 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
     // 主线程只负责建立剪贴板事务（含延迟数据提供者）后立即返回，把 Cmd+V
     // 投递放到后台线程：这样目标应用读取剪贴板时，AppKit 主线程 RunLoop
     // 处于完全空闲状态，可以微秒级回调 provideDataForType:，不会发生死锁。
+    #[cfg(target_os = "macos")]
+    let before = input_marker(target_pid).await;
+    if !is_current() {
+        return DeliveryResult::not_inserted("听写已保存到历史记录");
+    }
     let app_handle = app.clone();
     let owned_text = text.to_string();
     let prepared = run_on_main_thread(app, move || {
@@ -178,45 +233,24 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
         Ok(Ok(value)) => value,
         Ok(Err(error)) | Err(error) => {
             eprintln!("[delivery] 无法建立透明剪贴板事务：{error}");
-            // 保留原剪贴板失败时也要让文字落地：退化成直接写入听写文字并粘贴，
-            // 用户至少拿得到结果，而不是既没粘贴又丢了剪贴板。
-            let fallback_text = text.to_string();
-            let app_handle = app.clone();
-            let fallback = run_on_main_thread(app, move || {
-                write_temporary_text_ignoring_previous(&app_handle, &fallback_text)
-            })
-            .await;
-            if !matches!(fallback, Ok(Ok(()))) {
-                return DeliveryResult {
-                    pasted: false,
-                    copied: false,
-                    message: "本次未自动粘贴，也无法写入剪贴板。听写文字仍可从历史记录找回。"
-                        .into(),
-                };
-            }
-            let paste_triggered =
-                tokio::task::spawn_blocking(move || is_current() && simulate_paste())
-                    .await
-                    .unwrap_or(false);
-            if paste_triggered {
-                tokio::time::sleep(CLIPBOARD_RESTORE_DELAY).await;
-            }
-            return DeliveryResult {
-                pasted: paste_triggered,
-                copied: false,
-                message: if paste_triggered {
-                    "已插入到当前输入位置；原剪贴板未能保留，现在剪贴板里是本次听写文字。".into()
-                } else {
-                    "未能触发自动粘贴；听写文字已放入剪贴板，可直接粘贴。".into()
-                },
-            };
+            // Do not overwrite another copy or report a synthetic key press as success.
+            return DeliveryResult::not_inserted("剪贴板暂不可用，未自动插入");
         }
     };
 
     let consumed_flag = transaction.consumed_flag();
-    let paste_triggered = tokio::task::spawn_blocking(move || is_current() && simulate_paste())
-        .await
-        .unwrap_or(false);
+    let paste_triggered = tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        if target_pid.is_none()
+            || crate::overlay::frontmost_pid() != target_pid
+            || macos_modifier_keys_down()
+        {
+            return false;
+        }
+        is_current() && simulate_paste()
+    })
+    .await
+    .unwrap_or(false);
 
     let waited_consumed = if paste_triggered {
         if let Some(flag) = consumed_flag.as_ref() {
@@ -297,6 +331,11 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
         };
     }
 
+    #[cfg(target_os = "macos")]
+    if !insertion_observed(before, input_marker(target_pid).await, text) {
+        return DeliveryResult::not_inserted("未确认插入，已保留听写文字");
+    }
+
     let message = match restore_outcome {
         ClipboardRestoreOutcome::Restored => "已插入到当前输入位置，原剪贴板已恢复。".into(),
         ClipboardRestoreOutcome::ExternalChangePreserved => {
@@ -358,22 +397,23 @@ where
 /// 等用户把快捷键的修饰键都松开。Option 还按着时合成的 Cmd+V 会被目标
 /// 应用当成 ⌥⌘V（“粘贴并匹配样式”或直接无反应），这是“有时候粘不进去”
 /// 最常见的成因。
-async fn wait_for_shortcut_modifiers_released(timeout: std::time::Duration) {
+async fn wait_for_shortcut_modifiers_released(timeout: std::time::Duration) -> bool {
     #[cfg(target_os = "macos")]
     {
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
             if !macos_modifier_keys_down() {
-                return;
+                return true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        eprintln!("[delivery] 修饰键在超时内没有松开，仍然尝试粘贴");
+        !macos_modifier_keys_down()
     }
 
     #[cfg(not(target_os = "macos"))]
     {
         let _ = timeout;
+        true
     }
 }
 
@@ -995,7 +1035,6 @@ pub(crate) struct AxFocusElement {
     pub selected_text_settable: bool,
     pub selected_text_range_settable: bool,
     pub has_editable_ancestor: bool,
-    pub has_selected_text: bool,
     pub has_selected_text_range: bool,
     pub insertion_point_line: Option<f64>,
 }
@@ -1121,7 +1160,7 @@ mod macos_ax {
     use std::ffi::c_void;
     use std::ptr;
 
-    use super::{AxFocusElement, AxFocusProbe};
+    use super::{AxFocusElement, AxFocusProbe, InputMarker};
 
     type AXUIElementRef = *mut c_void;
     type AXError = i32;
@@ -1135,6 +1174,9 @@ mod macos_ax {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
+        fn AXValueGetTypeID() -> core_foundation::base::CFTypeID;
+        fn AXValueGetType(value: CFTypeRef) -> u32;
+        fn AXValueGetValue(value: CFTypeRef, kind: u32, dest: *mut c_void) -> u8;
         fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
         fn AXUIElementSetMessagingTimeout(
             element: AXUIElementRef,
@@ -1206,6 +1248,51 @@ mod macos_ax {
         err == K_AX_ERROR_SUCCESS && settable != 0
     }
 
+    fn selected_range(el: AXUIElementRef) -> Option<(usize, usize)> {
+        use core_foundation::base::CFRange;
+        const AX_RANGE: u32 = 4; // kAXValueTypeCFRange
+        let value = copy_attr(el, "AXSelectedTextRange").ok()?;
+        let mut range = CFRange::init(0, 0);
+        // Check both wrapper and payload type before writing to the CFRange.
+        unsafe {
+            if CFGetTypeID(value.0) != AXValueGetTypeID()
+                || AXValueGetType(value.0) != AX_RANGE
+                || AXValueGetValue(value.0, AX_RANGE, std::ptr::addr_of_mut!(range).cast()) == 0
+            {
+                return None;
+            }
+        }
+        Some((
+            range.location.try_into().ok()?,
+            range.length.try_into().ok()?,
+        ))
+    }
+
+    pub(super) fn input_marker(pid: i32) -> Option<InputMarker> {
+        let app = unsafe { AXUIElementCreateApplication(pid) };
+        if app.is_null() {
+            return None;
+        }
+        let _guard = OwnedCf(app as CFTypeRef);
+        unsafe {
+            AXUIElementSetMessagingTimeout(app, 0.05);
+        }
+        let focused = copy_attr(app, "AXFocusedUIElement").ok()?;
+        let el = focused.0 as AXUIElementRef;
+        unsafe {
+            AXUIElementSetMessagingTimeout(el, 0.05);
+        }
+        let selection = selected_range(el);
+        let characters = copy_f64_attr(el, "AXNumberOfCharacters")
+            .filter(|n| (0.0..1_000_000_000.0).contains(n))
+            .map(|n| n as usize);
+        Some(InputMarker {
+            field: unsafe { core_foundation::base::CFHash(focused.0) },
+            selection,
+            characters,
+        })
+    }
+
     pub fn probe_application_focus(pid: i32, app_name: &str) -> AxFocusProbe {
         let app_ref = unsafe { AXUIElementCreateApplication(pid) };
         if app_ref.is_null() {
@@ -1249,8 +1336,6 @@ mod macos_ax {
         let selected_text_range_settable = is_attr_settable(el, "AXSelectedTextRange");
         let has_editable_ancestor = copy_attr(el, "AXEditableAncestor").is_ok()
             || copy_attr(el, "AXHighestEditableAncestor").is_ok();
-        let has_selected_text =
-            copy_string_attr(el, "AXSelectedText").is_some_and(|text| !text.is_empty());
         let has_selected_text_range = copy_attr(el, "AXSelectedTextRange").is_ok();
         let insertion_point_line = copy_f64_attr(el, "AXInsertionPointLineNumber")
             .filter(|v| (0.0..1_000_000_000.0).contains(v));
@@ -1263,7 +1348,6 @@ mod macos_ax {
             selected_text_settable,
             selected_text_range_settable,
             has_editable_ancestor,
-            has_selected_text,
             has_selected_text_range,
             insertion_point_line,
         })
@@ -1339,36 +1423,6 @@ fn simulate_paste() -> bool {
     }
 }
 
-/// 剪贴板事务建立失败时的兜底：只把听写文字写进去，不尝试保留原内容。
-#[cfg(target_os = "macos")]
-fn write_temporary_text_ignoring_previous<R: Runtime>(
-    _app: &AppHandle<R>,
-    text: &str,
-) -> Result<(), String> {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-    use objc2_foundation::NSString;
-
-    let pasteboard = NSPasteboard::generalPasteboard();
-    let string = NSString::from_str(text);
-    pasteboard.clearContents();
-    if pasteboard.setString_forType(&string, unsafe { NSPasteboardTypeString }) {
-        Ok(())
-    } else {
-        Err("系统拒绝写入剪贴板".into())
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn write_temporary_text_ignoring_previous<R: Runtime>(
-    app: &AppHandle<R>,
-    text: &str,
-) -> Result<(), String> {
-    use tauri_plugin_clipboard_manager::ClipboardExt;
-    app.clipboard()
-        .write_text(text.to_string())
-        .map_err(|error| format!("无法写入剪贴板：{error}"))
-}
-
 /// Post Cmd+V directly through Core Graphics.
 ///
 /// 用 `Private` 事件源：`HIDSystemState` 会把当前物理按键状态合并进事件，
@@ -1438,6 +1492,54 @@ mod clipboard_transaction_tests {
         clipboard_is_still_temporary, freeze_delivery_target, is_unsupported_ax_app,
         needs_reactivation,
     };
+
+    #[test]
+    fn a_clipboard_read_alone_never_confirms_an_insertion() {
+        use super::{insertion_observed, InputMarker};
+        let before = InputMarker {
+            field: 10,
+            characters: Some(12),
+            selection: Some((4, 0)),
+        };
+        let after = InputMarker {
+            field: 10,
+            characters: Some(14),
+            selection: Some((6, 0)),
+        };
+        assert!(!insertion_observed(Some(before), Some(before), "语音"));
+        assert!(!insertion_observed(Some(before), None, "语音"));
+        assert!(!insertion_observed(None, None, "语音"));
+        assert!(!insertion_observed(
+            Some(before),
+            Some(InputMarker { field: 11, ..after }),
+            "语音"
+        ));
+        assert!(!insertion_observed(Some(before), Some(after), "新"));
+        assert!(insertion_observed(Some(before), Some(after), "语音"));
+    }
+
+    #[test]
+    fn an_insertion_may_replace_a_selection_or_expose_only_the_caret() {
+        use super::{insertion_observed, InputMarker};
+        let start = InputMarker {
+            field: 1,
+            characters: Some(12),
+            selection: Some((5, 3)),
+        };
+        let end = InputMarker {
+            field: 1,
+            characters: Some(12),
+            selection: Some((8, 0)),
+        };
+        assert!(insertion_observed(Some(start), Some(end), "测试稿"));
+        assert!(!insertion_observed(Some(start), Some(start), "测试稿"));
+        let partial = InputMarker {
+            characters: None,
+            ..end
+        };
+        assert!(insertion_observed(Some(start), Some(partial), "𠮷字"));
+        assert!(!insertion_observed(Some(start), Some(partial), "文字"));
+    }
 
     #[test]
     fn recognizes_unsupported_ax_apps() {

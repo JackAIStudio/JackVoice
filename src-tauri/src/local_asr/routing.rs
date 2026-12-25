@@ -45,6 +45,13 @@ pub enum AutoReason {
     GpuBusy,
     CpuBusy,
     CloudInterrupted,
+    ConnectTimeout,
+    ConnectFailed,
+    StreamStalled,
+    StreamBacklog,
+    FinishTimeout,
+    FinishFailed,
+    EmptyCloudResult,
     #[serde(other)]
     Unknown,
 }
@@ -237,7 +244,11 @@ fn choose(
         Mode::Local => (if installed { Local } else { RecordOnly }, None),
         Mode::Cloud => (if has_key { Cloud } else { RecordOnly }, None),
         Mode::Auto if !has_key => (if installed { Local } else { RecordOnly }, Some(NoKey)),
-        Mode::Auto if installed && recent_failure => (Local, Some(RecentCloudFailure)),
+        // Only defer optional offloading. A cloud-first user gets a fresh
+        // attempt on every online take, even after a previous interruption.
+        Mode::Auto if installed && preference == AutoPreference::Local && recent_failure => {
+            (Local, Some(RecentCloudFailure))
+        }
         // Don't even query the network stack if we are going to stay on device.
         Mode::Auto if installed && preference == AutoPreference::Local && pressure.is_none() => {
             (Local, Some(LocalPreferred))
@@ -421,9 +432,12 @@ mod tests {
             let offline = choose(Mode::Auto, pref, true, true, busy, false, || true);
             assert_eq!(offline.route, Local);
             assert_eq!(offline.reason, Some(Offline));
-            let cooldown = choose(Mode::Auto, pref, true, true, busy, true, || panic!());
-            assert_eq!(cooldown.route, Local);
-            assert_eq!(cooldown.reason, Some(RecentCloudFailure));
+            let retry = choose(Mode::Auto, pref, true, true, busy, true, || false);
+            assert_eq!(retry, online);
+            assert_eq!(
+                choose(Mode::Auto, pref, true, true, busy, true, || true),
+                offline
+            );
         }
     }
 

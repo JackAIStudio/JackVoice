@@ -606,21 +606,13 @@ pub fn hide_overlay(app: &AppHandle) {
     ensure_main_stays_in_background(app);
 }
 
-/// Hide the capsule before delivery. When the chosen target is already the
-/// current app, do not activate it again: activating can select a different
-/// window in multi-window apps and discard the user's original caret.
-pub fn hide_overlay_for_delivery(app: &AppHandle, reactivate_target: bool) {
-    cancel_recenter_flash(app);
-    if reactivate_target {
-        hide_overlay(app);
+/// Reusing a visible capsule must not activate it or reset the paste target.
+pub fn ensure_result_visible(app: &AppHandle) {
+    if app.get_webview_window(OVERLAY_LABEL)
+        .is_some_and(|w| w.is_visible().unwrap_or(false)) {
         return;
     }
-    reset_hover_on_hide(app);
-    if let Some(window) = app.get_webview_window(OVERLAY_LABEL) {
-        let _ = window.hide();
-    }
-    collapse_hidden_overlay(app);
-    conceal_main_if_unwanted(app);
+    show_overlay(app);
 }
 
 /// The user's working app when dictation started. Identity is the process

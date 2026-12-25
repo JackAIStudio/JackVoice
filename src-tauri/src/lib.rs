@@ -646,16 +646,15 @@ fn set_overlay_height(
 /// "copy" button that appears when auto-insertion was not detected.
 #[tauri::command]
 fn copy_last_transcript(
+    result_id: String,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<DeliveryResult, String> {
-    let text = state.snapshot().transcript.trim().to_string();
-    if text.is_empty() {
-        return Err("没有可复制的文本。".into());
-    }
+    let text = state.prompt_text(&result_id)?;
     app.clipboard()
         .write_text(text)
         .map_err(|e| format!("复制到剪贴板失败：{e}"))?;
+    state.record_delivery(&app, &result_id, history::DeliveryStatus::Copied);
     Ok(DeliveryResult {
         pasted: false,
         copied: true,
@@ -668,37 +667,11 @@ fn copy_last_transcript(
 /// same transparent clipboard transaction as first delivery.
 #[tauri::command]
 async fn retry_last_transcript(
+    result_id: String,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<DeliveryResult, String> {
-    let text = state.snapshot().transcript.trim().to_string();
-    if text.is_empty() {
-        return Err("没有可重试的听写文字。".into());
-    }
-
-    let target = crate::overlay::remembered_frontmost_app();
-    if let Some(target_app) = target.as_ref() {
-        crate::overlay::bring_target_forward(&app, target_app);
-    }
-    crate::overlay::hide_overlay(&app);
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-    // The user explicitly requested retry from the capsule; trust their intent
-    // and deliver via best-effort paste rather than gating behind AX probes.
-    let result = delivery::deliver_text_to(
-        &app,
-        &text,
-        delivery::InsertionProbe::Unknown,
-        target.as_ref().map(|target| target.pid),
-    )
-    .await;
-    let ui = state.apply_delivery_result(&result);
-    let _ = app.emit("jackvoice://state", ui);
-    let _ = app.emit("jackvoice://delivery", result.clone());
-    if !result.pasted {
-        crate::overlay::show_overlay(&app);
-    }
-    Ok(result)
+    state.retry_prompt(&app, result_id).await
 }
 
 /// 胶囊上的任何鼠标交互都记一笔：它会让 macOS 补发一个 Reopen，
@@ -729,13 +702,8 @@ fn refresh_overlay_target(app: AppHandle, state: tauri::State<'_, AppState>) {
 /// 前端在复制完成或手动关闭时会请求收起胶囊。若新一轮听写已经开始，不能把
 /// 新一轮的胶囊藏掉。
 #[tauri::command]
-fn dismiss_overlay(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    if state.dictation_running() {
-        return Ok(());
-    }
-    state.clear_copy_prompt();
-    crate::overlay::hide_overlay(&app);
-    Ok(())
+fn dismiss_overlay(result_id: String, app: AppHandle, state: tauri::State<'_, AppState>) {
+    state.dismiss_prompt(&app, &result_id);
 }
 
 #[tauri::command]
