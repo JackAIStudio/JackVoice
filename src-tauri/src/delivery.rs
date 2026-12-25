@@ -1,3 +1,4 @@
+use crate::history::DeliveryStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Runtime};
@@ -24,8 +25,7 @@ const FRONTMOST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeliveryResult {
-    pub pasted: bool,
-    pub copied: bool,
+    pub status: DeliveryStatus,
     pub message: String,
 }
 
@@ -101,8 +101,7 @@ const GENERIC_CONTAINER_ROLES: &[&str] = &[
 impl DeliveryResult {
     pub fn not_inserted(message: &str) -> Self {
         Self {
-            pasted: false,
-            copied: false,
+            status: DeliveryStatus::Unconfirmed,
             message: message.into(),
         }
     }
@@ -115,6 +114,7 @@ impl DeliveryResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InputMarker {
     field: usize,
+    window: Option<usize>,
     selection: Option<(usize, usize)>,
     characters: Option<usize>,
 }
@@ -124,7 +124,7 @@ fn insertion_observed(before: Option<InputMarker>, after: Option<InputMarker>, t
     let (Some(start), Some(end)) = (before, after) else {
         return false;
     };
-    if start.field != end.field || text.is_empty() {
+    if start.field != end.field || changed_window(before, after) || text.is_empty() {
         return false;
     }
     let expected = text.encode_utf16().count();
@@ -133,14 +133,110 @@ fn insertion_observed(before: Option<InputMarker>, after: Option<InputMarker>, t
         (Some((pos, _)), Some((cursor, 0))) => pos.checked_add(expected) == Some(cursor),
         _ => false,
     };
-    match (start.characters, end.characters) {
+    // A contenteditable field can move the caret before it updates the
+    // character count. Neither independent signal should veto the other.
+    let grew = match (start.characters, end.characters) {
         (Some(old), Some(new)) if old != new => {
             old.checked_sub(replaced)
                 .and_then(|n| n.checked_add(expected))
                 == Some(new)
         }
-        (Some(_), Some(_)) => moved && replaced == expected,
-        _ => moved,
+        _ => false,
+    };
+    moved || grew
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn changed_window(before: Option<InputMarker>, after: Option<InputMarker>) -> bool {
+    matches!((before.and_then(|m| m.window), after.and_then(|m| m.window)),
+        (Some(a), Some(b)) if a != b)
+}
+
+/// A pasteboard read is not evidence of insertion by itself. Keep a separate
+/// receipt for editors with incomplete or virtualized accessibility data.
+#[cfg(any(target_os = "macos", test))]
+struct PasteCheck {
+    before: Option<InputMarker>,
+    probe: InsertionProbe,
+    virtual_editor: bool,
+    fresh_read: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PasteCheck {
+    fn classify(&self, after: Option<InputMarker>, text: &str) -> DeliveryStatus {
+        use DeliveryStatus::{Inserted, PasteSent, Unconfirmed};
+        if text.is_empty()
+            || self.probe == InsertionProbe::NotInsertable
+            || changed_window(self.before, after)
+        {
+            return Unconfirmed;
+        }
+        if insertion_observed(self.before, after, text) {
+            return Inserted;
+        }
+        if !self.fresh_read {
+            return Unconfirmed;
+        }
+        // Obsidian and chat editors can rebuild their editable node on input,
+        // or expose the same placeholder range even while the user is typing.
+        // Never claim exact insertion from those markers or encourage a duplicate.
+        if self.virtual_editor {
+            return PasteSent;
+        }
+        if self.probe != InsertionProbe::Insertable {
+            return Unconfirmed;
+        }
+        match (self.before, after) {
+            (Some(a), Some(b)) if a.field != b.field => Unconfirmed,
+            (Some(a), Some(b))
+                if a.selection.zip(b.selection).is_some()
+                    || a.characters.zip(b.characters).is_some() =>
+            {
+                Unconfirmed
+            }
+            // Editable field, no comparable metadata, command issued and read.
+            _ => PasteSent,
+        }
+    }
+
+    async fn verify<F: std::future::Future<Output = Option<InputMarker>>>(
+        &self,
+        text: &str,
+        still_focused: impl Fn() -> bool,
+        mut sample: impl FnMut() -> F,
+    ) -> DeliveryStatus {
+        use DeliveryStatus::{Inserted, Unconfirmed};
+        let start = tokio::time::Instant::now();
+        let deadline = start + std::time::Duration::from_millis(450);
+        let mut decision = Unconfirmed;
+        // The first sample is already after POST_CONSUME_GRACE_DELAY. Retry
+        // numeric observations only, never the keypress or clipboard write.
+        for delay in [0, 90, 240] {
+            if delay > 0 {
+                tokio::time::sleep_until(start + std::time::Duration::from_millis(delay)).await;
+            }
+            if !still_focused() {
+                return Unconfirmed;
+            }
+            let Ok(after) = tokio::time::timeout_at(deadline, sample()).await else {
+                break;
+            };
+            if changed_window(self.before, after) || !still_focused() {
+                return Unconfirmed;
+            }
+            let observed = self.classify(after, text);
+            if observed == Inserted || self.before.is_none() {
+                return observed;
+            }
+            if after.is_some() || delay == 0 {
+                decision = observed;
+            }
+        }
+        if !still_focused() {
+            return Unconfirmed;
+        }
+        decision
     }
 }
 
@@ -165,22 +261,21 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
     app: &AppHandle<R>,
     text: &str,
     probe: InsertionProbe,
-    target_pid: Option<i32>,
+    target: Option<&crate::overlay::FrontmostApp>,
     is_current: impl Fn() -> bool + Send + 'static,
 ) -> DeliveryResult {
+    let target_pid = target.map(|app| app.pid);
     let text = text.trim();
     if text.is_empty() {
         return DeliveryResult {
-            pasted: false,
-            copied: false,
+            status: DeliveryStatus::Unconfirmed,
             message: "没有可插入的文本。".into(),
         };
     }
 
     if probe == InsertionProbe::NotInsertable {
         return DeliveryResult {
-            pasted: false,
-            copied: false,
+            status: DeliveryStatus::Unconfirmed,
             message: "未检测到输入焦点，未自动插入；原剪贴板保持不变。可重新选择输入位置后重试。"
                 .into(),
         };
@@ -193,8 +288,7 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
         if !wait_until_frontmost(pid, FRONTMOST_TIMEOUT).await {
             // 目标应用没有回到前台时粘贴必然落到别处，宁可让用户手动重试。
             return DeliveryResult {
-                pasted: false,
-                copied: false,
+                status: DeliveryStatus::Unconfirmed,
                 message: "目标应用没有回到前台，本次未自动插入；可点击“重试”或手动复制。".into(),
             };
         }
@@ -202,8 +296,7 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
 
     if !is_current() {
         return DeliveryResult {
-            pasted: false,
-            copied: false,
+            status: DeliveryStatus::Unconfirmed,
             message: "听写已保存至历史记录。".into(),
         };
     }
@@ -239,18 +332,26 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
     };
 
     let consumed_flag = transaction.consumed_flag();
-    let paste_triggered = tokio::task::spawn_blocking(move || {
+    let flag_at_key = consumed_flag.clone();
+    let (paste_triggered, read_before_key) = tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
         if target_pid.is_none()
             || crate::overlay::frontmost_pid() != target_pid
             || macos_modifier_keys_down()
         {
-            return false;
+            return (false, false);
         }
-        is_current() && simulate_paste()
+        if !is_current() {
+            return (false, false);
+        }
+        let already_read = flag_at_key.is_some_and(|flag| flag.load(Ordering::Acquire));
+        (simulate_paste(), already_read)
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or((false, false));
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = read_before_key;
 
     let waited_consumed = if paste_triggered {
         if let Some(flag) = consumed_flag.as_ref() {
@@ -285,8 +386,7 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
 
     if !paste_triggered {
         return DeliveryResult {
-            pasted: false,
-            copied: false,
+            status: DeliveryStatus::Unconfirmed,
             message: match restore_outcome {
                 ClipboardRestoreOutcome::Restored => {
                     "未能触发自动粘贴，原剪贴板已恢复。可重试或明确点击“复制”。".into()
@@ -313,8 +413,7 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
             CLIPBOARD_RESTORE_DELAY.as_millis()
         );
         return DeliveryResult {
-            pasted: false,
-            copied: false,
+            status: DeliveryStatus::Unconfirmed,
             message: match restore_outcome {
                 ClipboardRestoreOutcome::Restored => {
                     "未检测到输入焦点，未自动插入；原剪贴板保持不变。可重试或点击“复制”。".into()
@@ -332,8 +431,34 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
     }
 
     #[cfg(target_os = "macos")]
-    if !insertion_observed(before, input_marker(target_pid).await, text) {
-        return DeliveryResult::not_inserted("未确认插入，已保留听写文字");
+    {
+        let check = PasteCheck {
+            before,
+            probe,
+            virtual_editor: is_unsupported_ax_app(target.map(|app| app.name.as_str())),
+            // A reader before Cmd+V may be a clipboard utility. Restoration
+            // itself may request data. Neither counts as an editor receipt.
+            fresh_read: !read_before_key
+                && waited_consumed
+                && restore_outcome == ClipboardRestoreOutcome::Restored,
+        };
+        let outcome = check
+            .verify(
+                text,
+                || target_pid.is_some() && crate::overlay::frontmost_pid() == target_pid,
+                || input_marker(target_pid),
+            )
+            .await;
+        match outcome {
+            DeliveryStatus::Inserted => {}
+            DeliveryStatus::PasteSent => {
+                return DeliveryResult {
+                    status: DeliveryStatus::PasteSent,
+                    message: "已发送粘贴，文字已保存在听写记录中。".into(),
+                }
+            }
+            _ => return DeliveryResult::not_inserted("未确认插入，已保留听写文字"),
+        }
     }
 
     let message = match restore_outcome {
@@ -347,8 +472,7 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
     };
 
     DeliveryResult {
-        pasted: true,
-        copied: false,
+        status: DeliveryStatus::Inserted,
         message,
     }
 }
@@ -962,6 +1086,7 @@ pub fn is_unsupported_ax_app(name: Option<&str>) -> bool {
             | "lark"
             | "slack"
             | "discord"
+            | "codex"
             | "obsidian"
             | "notion"
             | "chatgpt"
@@ -1282,15 +1407,30 @@ mod macos_ax {
         unsafe {
             AXUIElementSetMessagingTimeout(el, 0.05);
         }
-        let selection = selected_range(el);
-        let characters = copy_f64_attr(el, "AXNumberOfCharacters")
-            .filter(|n| (0.0..1_000_000_000.0).contains(n))
-            .map(|n| n as usize);
-        Some(InputMarker {
-            field: unsafe { core_foundation::base::CFHash(focused.0) },
-            selection,
-            characters,
-        })
+        let window = copy_attr(el, "AXWindow")
+            .ok()
+            .map(|w| unsafe { core_foundation::base::CFHash(w.0) });
+        let sample = |field: &OwnedCf| {
+            let element = field.0 as AXUIElementRef;
+            unsafe {
+                AXUIElementSetMessagingTimeout(element, 0.04);
+            }
+            InputMarker {
+                field: unsafe { core_foundation::base::CFHash(field.0) },
+                window,
+                selection: selected_range(element),
+                characters: copy_f64_attr(element, "AXNumberOfCharacters")
+                    .filter(|n| (0.0..1_000_000_000.0).contains(n))
+                    .map(|n| n as usize),
+            }
+        };
+        let direct = sample(&focused);
+        if direct.selection.is_none() && direct.characters.is_none() {
+            if let Ok(editor) = copy_attr(el, "AXEditableAncestor") {
+                return Some(sample(&editor));
+            }
+        }
+        Some(direct)
     }
 
     pub fn probe_application_focus(pid: i32, app_name: &str) -> AxFocusProbe {
@@ -1498,11 +1638,13 @@ mod clipboard_transaction_tests {
         use super::{insertion_observed, InputMarker};
         let before = InputMarker {
             field: 10,
+            window: Some(1),
             characters: Some(12),
             selection: Some((4, 0)),
         };
         let after = InputMarker {
             field: 10,
+            window: Some(1),
             characters: Some(14),
             selection: Some((6, 0)),
         };
@@ -1523,11 +1665,13 @@ mod clipboard_transaction_tests {
         use super::{insertion_observed, InputMarker};
         let start = InputMarker {
             field: 1,
+            window: Some(1),
             characters: Some(12),
             selection: Some((5, 3)),
         };
         let end = InputMarker {
             field: 1,
+            window: Some(1),
             characters: Some(12),
             selection: Some((8, 0)),
         };
@@ -1539,6 +1683,165 @@ mod clipboard_transaction_tests {
         };
         assert!(insertion_observed(Some(start), Some(partial), "𠮷字"));
         assert!(!insertion_observed(Some(start), Some(partial), "文字"));
+    }
+
+    #[test]
+    fn a_moving_caret_is_valid_even_if_character_count_is_stale() {
+        use super::{insertion_observed, InputMarker};
+        let start = InputMarker {
+            window: Some(7),
+            field: 44,
+            characters: Some(475),
+            selection: Some((318, 0)),
+        };
+        let moved = InputMarker {
+            selection: Some((320, 0)),
+            ..start
+        };
+        assert!(insertion_observed(Some(start), Some(moved), "测试"));
+        assert!(!insertion_observed(
+            Some(start),
+            Some(InputMarker {
+                window: Some(8),
+                ..moved
+            }),
+            "测试"
+        ));
+        let reformatted = InputMarker {
+            characters: Some(478),
+            ..moved
+        };
+        assert!(insertion_observed(Some(start), Some(reformatted), "测试"));
+    }
+
+    #[test]
+    fn editor_receipts_require_a_new_pasteboard_read_and_never_claim_insertion() {
+        use super::{DeliveryStatus::*, InputMarker, InsertionProbe, PasteCheck};
+        let placeholder = InputMarker {
+            window: Some(7),
+            field: 44,
+            characters: Some(0),
+            selection: Some((0, 0)),
+        };
+        for app_name in ["Obsidian", "ChatGPT", "Codex"] {
+            let check = PasteCheck {
+                before: Some(placeholder),
+                probe: InsertionProbe::Unknown,
+                virtual_editor: is_unsupported_ax_app(Some(app_name)),
+                fresh_read: true,
+            };
+            assert_eq!(check.classify(Some(placeholder), "测试内容"), PasteSent);
+            assert_eq!(check.classify(None, "测试内容"), PasteSent);
+            let rebuilt = InputMarker {
+                field: 45,
+                ..placeholder
+            };
+            assert_eq!(check.classify(Some(rebuilt), "测试内容"), PasteSent);
+            let other_window = InputMarker {
+                window: Some(3),
+                ..rebuilt
+            };
+            assert_eq!(check.classify(Some(other_window), "测试内容"), Unconfirmed);
+            let early_read = PasteCheck {
+                fresh_read: false,
+                ..check
+            };
+            assert_eq!(
+                early_read.classify(Some(placeholder), "测试内容"),
+                Unconfirmed
+            );
+            let no_caret = PasteCheck {
+                probe: InsertionProbe::NotInsertable,
+                ..check
+            };
+            assert_eq!(no_caret.classify(None, "测试内容"), Unconfirmed);
+        }
+    }
+
+    #[test]
+    fn stable_fields_with_no_edit_keep_the_recovery_card() {
+        use super::{DeliveryStatus::*, InputMarker, InsertionProbe, PasteCheck};
+        let field = InputMarker {
+            window: Some(1),
+            field: 1,
+            characters: Some(8),
+            selection: Some((4, 0)),
+        };
+        let check = PasteCheck {
+            before: Some(field),
+            probe: InsertionProbe::Insertable,
+            virtual_editor: false,
+            fresh_read: true,
+        };
+        assert_eq!(check.classify(Some(field), "文字"), Unconfirmed);
+        assert_eq!(
+            check.classify(Some(InputMarker { field: 2, ..field }), "文字"),
+            Unconfirmed
+        );
+        let updated = InputMarker {
+            characters: Some(10),
+            ..field
+        };
+        assert_eq!(check.classify(Some(updated), "文字"), Inserted);
+        let opaque = PasteCheck {
+            before: None,
+            ..check
+        };
+        assert_eq!(opaque.classify(None, "文字"), PasteSent);
+        let unknown = PasteCheck {
+            probe: InsertionProbe::Unknown,
+            ..opaque
+        };
+        assert_eq!(unknown.classify(None, "文字"), Unconfirmed);
+    }
+
+    #[tokio::test]
+    async fn delayed_editor_feedback_is_rechecked_without_posting_a_second_paste() {
+        use super::{DeliveryStatus::*, InputMarker, InsertionProbe, PasteCheck};
+        let start = InputMarker {
+            window: Some(7),
+            field: 3,
+            characters: Some(26),
+            selection: Some((8, 0)),
+        };
+        let check = PasteCheck {
+            before: Some(start),
+            probe: InsertionProbe::Insertable,
+            virtual_editor: true,
+            fresh_read: true,
+        };
+        let mut reads = 0;
+        let outcome = check
+            .verify(
+                "听写",
+                || true,
+                || {
+                    reads += 1;
+                    std::future::ready(Some(if reads == 1 {
+                        start
+                    } else {
+                        InputMarker {
+                            selection: Some((10, 0)),
+                            ..start
+                        }
+                    }))
+                },
+            )
+            .await;
+        assert_eq!(reads, 2);
+        assert_eq!(outcome, Inserted);
+        let focused = std::cell::Cell::new(true);
+        let lost = check
+            .verify(
+                "听写",
+                || focused.get(),
+                || {
+                    focused.set(false);
+                    std::future::ready(Some(start))
+                },
+            )
+            .await;
+        assert_eq!(lost, Unconfirmed);
     }
 
     #[test]

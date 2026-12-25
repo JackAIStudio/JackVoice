@@ -656,8 +656,7 @@ fn copy_last_transcript(
         .map_err(|e| format!("复制到剪贴板失败：{e}"))?;
     state.record_delivery(&app, &result_id, history::DeliveryStatus::Copied);
     Ok(DeliveryResult {
-        pasted: false,
-        copied: true,
+        status: history::DeliveryStatus::Copied,
         message: "已复制到剪贴板。".into(),
     })
 }

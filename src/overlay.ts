@@ -29,8 +29,7 @@ type UiState = {
 };
 
 type DeliveryResult = {
-  pasted: boolean;
-  copied: boolean;
+  status: "inserted" | "pasteSent" | "unconfirmed" | "copied";
   message: string;
 };
 
@@ -431,7 +430,7 @@ async function retryResult() {
 
   try {
     const delivery = await invoke<DeliveryResult>("retry_last_transcript", { resultId });
-    if (lastState?.resultId !== resultId || delivery.pasted) return;
+    if (lastState?.resultId !== resultId || delivery.status !== "unconfirmed") return;
     resultStatusText = "未确认插入";
     paintResultChrome();
   } catch {

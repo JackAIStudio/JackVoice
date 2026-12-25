@@ -74,6 +74,8 @@ impl RecognitionContext {
 #[serde(rename_all = "camelCase")]
 pub enum DeliveryStatus {
     Inserted,
+    /// The paste command was sent and read, but the editor did not expose an exact edit.
+    PasteSent,
     Unconfirmed,
     Interrupted,
     Manual,
@@ -745,6 +747,12 @@ mod tests {
         assert_eq!(
             serde_json::to_value(record).unwrap()["deliveryStatus"],
             "unconfirmed"
+        );
+        set_delivery_status(&dir, "test", DeliveryStatus::PasteSent).unwrap();
+        let sent = record_by_id(&dir, "test").unwrap();
+        assert_eq!(
+            serde_json::to_value(sent).unwrap()["deliveryStatus"],
+            "pasteSent"
         );
         set_delivery_status(&dir, "missing", DeliveryStatus::Copied).unwrap();
         assert_eq!(load(&dir).records.len(), 1);

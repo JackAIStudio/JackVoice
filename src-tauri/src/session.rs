@@ -691,13 +691,16 @@ impl AppState {
             app,
             &text,
             delivery::InsertionProbe::Unknown,
-            target.as_ref().map(|a| a.pid),
+            target.as_ref(),
             move || is_prompt(&handle.state::<AppState>().ui.lock(), &retry_id),
         )
         .await;
-        if result.pasted {
+        if matches!(
+            result.status,
+            DeliveryStatus::Inserted | DeliveryStatus::PasteSent
+        ) {
             self.dismiss_prompt(app, &id);
-            self.record_delivery(app, &id, DeliveryStatus::Inserted);
+            self.record_delivery(app, &id, result.status);
         }
         Ok(result)
     }
@@ -3037,11 +3040,7 @@ async fn finalize_and_report(app: &AppHandle, job: FinalizeJob) {
     } else if !can_deliver {
         Some(DeliveryStatus::Preview)
     } else if let Some(result) = &delivery_result {
-        Some(if result.pasted {
-            DeliveryStatus::Inserted
-        } else {
-            DeliveryStatus::Unconfirmed
-        })
+        Some(result.status)
     } else if still_the_latest_session(app, session_id) {
         Some(DeliveryStatus::Manual)
     } else {
@@ -3142,13 +3141,9 @@ async fn deliver_finalized_text(
     }
     let app_for_check = app.clone();
     Some(
-        delivery::deliver_text_if_current(
-            app,
-            text,
-            probe,
-            target.map(|target| target.pid),
-            move || still_the_latest_session(&app_for_check, session_id),
-        )
+        delivery::deliver_text_if_current(app, text, probe, target, move || {
+            still_the_latest_session(&app_for_check, session_id)
+        })
         .await,
     )
 }
@@ -3315,16 +3310,7 @@ fn report_finalize(app: &AppHandle, report: FinalizeReport) {
         return;
     }
     let has_text = !final_text.trim().is_empty();
-    let prompt = has_text
-        && matches!(
-            delivery_status,
-            Some(
-                DeliveryStatus::Unconfirmed
-                    | DeliveryStatus::Preview
-                    | DeliveryStatus::Manual
-                    | DeliveryStatus::Interrupted
-            )
-        );
+    let prompt = has_text && needs_result_card(delivery_status);
     ui.audio_level = 0.0;
     ui.transcript = final_text;
     ui.needs_copy_prompt = prompt;
@@ -3381,6 +3367,18 @@ fn report_finalize(app: &AppHandle, report: FinalizeReport) {
     if phase_is_error {
         schedule_error_overlay_hide(app, session_id);
     }
+}
+
+fn needs_result_card(status: Option<DeliveryStatus>) -> bool {
+    matches!(
+        status,
+        Some(
+            DeliveryStatus::Unconfirmed
+                | DeliveryStatus::Preview
+                | DeliveryStatus::Manual
+                | DeliveryStatus::Interrupted
+        )
+    )
 }
 
 fn is_prompt(ui: &UiState, id: &str) -> bool {
@@ -3858,6 +3856,27 @@ mod capture_tests {
     }
 
     #[test]
+    fn confirmed_and_sent_pastes_hide_the_card_but_missing_feedback_preserves_it() {
+        for status in [DeliveryStatus::Inserted, DeliveryStatus::PasteSent] {
+            assert_eq!(
+                finished_overlay(false, needs_result_card(Some(status)), true),
+                FinishedOverlay::Hide
+            );
+        }
+        for status in [
+            DeliveryStatus::Unconfirmed,
+            DeliveryStatus::Interrupted,
+            DeliveryStatus::Manual,
+            DeliveryStatus::Preview,
+        ] {
+            assert_eq!(
+                finished_overlay(false, needs_result_card(Some(status)), true),
+                FinishedOverlay::ShowResult
+            );
+        }
+    }
+
+    #[test]
     fn rapid_restart_and_cancel_restore_the_first_unconfirmed_take() {
         let mut queue = PendingResults::default();
         let mut ui = UiState {
@@ -3902,6 +3921,7 @@ mod capture_tests {
         for outcome in [
             None,
             Some(DeliveryStatus::Inserted),
+            Some(DeliveryStatus::PasteSent),
             Some(DeliveryStatus::Memo),
         ] {
             ui.phase = "finalizing".into();

@@ -36,6 +36,7 @@ const autoReasons = {
 };
 const deliveryLabels = {
   inserted: "已插入",
+  pasteSent: "已发送粘贴",
   unconfirmed: "未确认插入",
   interrupted: "下一轮已开始，未自动插入",
   manual: "未自动插入",
