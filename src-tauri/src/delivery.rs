@@ -11,7 +11,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 const CLIPBOARD_RESTORE_DELAY: std::time::Duration = std::time::Duration::from_millis(900);
 /// 目标应用触发读取后，再短暂保留临时剪贴板的宽限时间：
 /// 部分应用（如 Chromium / Electron）一次粘贴可能连续读取多次。
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const POST_CONSUME_GRACE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 #[cfg(target_os = "macos")]
 const PASTE_CONSUME_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
@@ -206,15 +206,24 @@ impl PasteCheck {
         still_focused: impl Fn() -> bool,
         mut sample: impl FnMut() -> F,
     ) -> DeliveryStatus {
+        use std::time::Duration;
         use DeliveryStatus::{Inserted, Unconfirmed};
         let start = tokio::time::Instant::now();
-        let deadline = start + std::time::Duration::from_millis(450);
+        let deadline = start + POST_CONSUME_GRACE_DELAY + Duration::from_millis(450);
         let mut decision = Unconfirmed;
-        // The first sample is already after POST_CONSUME_GRACE_DELAY. Retry
-        // numeric observations only, never the keypress or clipboard write.
-        for delay in [0, 90, 240] {
-            if delay > 0 {
-                tokio::time::sleep_until(start + std::time::Duration::from_millis(delay)).await;
+        // Chat composers may clear on Return before the clipboard is restored.
+        // Look for an exact edit immediately, retaining the late checks for slow editors.
+        for delay in [
+            Duration::ZERO,
+            Duration::from_millis(90),
+            POST_CONSUME_GRACE_DELAY,
+            POST_CONSUME_GRACE_DELAY + Duration::from_millis(240),
+        ] {
+            if self.before.is_none() && delay < POST_CONSUME_GRACE_DELAY {
+                continue;
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep_until(start + delay).await;
             }
             if !still_focused() {
                 return Unconfirmed;
@@ -229,7 +238,7 @@ impl PasteCheck {
             if observed == Inserted || self.before.is_none() {
                 return observed;
             }
-            if after.is_some() || delay == 0 {
+            if after.is_some() || delay.is_zero() {
                 decision = observed;
             }
         }
@@ -237,6 +246,30 @@ impl PasteCheck {
             return Unconfirmed;
         }
         decision
+    }
+
+    /// Keep the full multi-read grace period even on an immediate match. A slow
+    /// AX call must not delay restoration, and restoration itself is never proof
+    /// of a read. Only a confirmed edit survives a subsequent focus/clipboard change.
+    async fn verify_and_restore<F: std::future::Future<Output = Option<InputMarker>>>(
+        &self,
+        text: &str,
+        still_focused: impl Fn() -> bool,
+        sample: impl FnMut() -> F,
+        restore: impl std::future::Future<Output = ClipboardRestoreOutcome>,
+    ) -> (DeliveryStatus, ClipboardRestoreOutcome) {
+        let (observed, restored) = tokio::join!(self.verify(text, &still_focused, sample), async {
+            tokio::time::sleep(POST_CONSUME_GRACE_DELAY).await;
+            restore.await
+        });
+        let status = if observed == DeliveryStatus::PasteSent
+            && (restored != ClipboardRestoreOutcome::Restored || !still_focused())
+        {
+            DeliveryStatus::Unconfirmed
+        } else {
+            observed
+        };
+        (status, restored)
     }
 }
 
@@ -353,35 +386,50 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
     #[cfg(not(target_os = "macos"))]
     let _ = read_before_key;
 
-    let waited_consumed = if paste_triggered {
-        if let Some(flag) = consumed_flag.as_ref() {
-            #[cfg(target_os = "macos")]
-            {
-                wait_for_paste_consumption(flag, CLIPBOARD_RESTORE_DELAY, POST_CONSUME_GRACE_DELAY)
-                    .await
+    let restore = async move {
+        let app_handle = app.clone();
+        match run_on_main_thread(app, move || transaction.finish(&app_handle)).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("[delivery] 恢复剪贴板任务失败：{error}");
+                ClipboardRestoreOutcome::Failed
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = flag;
-                tokio::time::sleep(CLIPBOARD_RESTORE_DELAY).await;
-                true
-            }
-        } else {
-            tokio::time::sleep(CLIPBOARD_RESTORE_DELAY).await;
-            true
         }
-    } else {
-        false
     };
 
-    let app_handle = app.clone();
-    let restored = run_on_main_thread(app, move || transaction.finish(&app_handle)).await;
-    let restore_outcome = match restored {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            eprintln!("[delivery] 恢复剪贴板任务失败：{error}");
-            ClipboardRestoreOutcome::Failed
+    #[cfg(target_os = "macos")]
+    let target_consumed = match consumed_flag.as_ref() {
+        Some(flag) if paste_triggered => {
+            wait_for_paste_consumption(flag, CLIPBOARD_RESTORE_DELAY).await
         }
+        _ => false,
+    };
+    #[cfg(target_os = "macos")]
+    let (outcome, restore_outcome) = if target_consumed {
+        let check = PasteCheck {
+            before,
+            probe,
+            virtual_editor: is_unsupported_ax_app(target.map(|app| app.name.as_str())),
+            // A reader before Cmd+V may be a clipboard utility.
+            fresh_read: !read_before_key,
+        };
+        check
+            .verify_and_restore(
+                text,
+                || target_pid.is_some() && crate::overlay::frontmost_pid() == target_pid,
+                || input_marker(target_pid),
+                restore,
+            )
+            .await
+    } else {
+        (DeliveryStatus::Unconfirmed, restore.await)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let restore_outcome = {
+        if paste_triggered {
+            tokio::time::sleep(CLIPBOARD_RESTORE_DELAY).await;
+        }
+        restore.await
     };
 
     if !paste_triggered {
@@ -402,11 +450,7 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
         };
     }
 
-    let target_consumed = match consumed_flag.as_ref() {
-        Some(flag) => waited_consumed || flag.load(Ordering::Acquire),
-        None => true,
-    };
-
+    #[cfg(target_os = "macos")]
     if !target_consumed {
         eprintln!(
             "[delivery] 目标应用在 {}ms 内未读取临时剪贴板，判定未检测到输入焦点",
@@ -432,23 +476,6 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
 
     #[cfg(target_os = "macos")]
     {
-        let check = PasteCheck {
-            before,
-            probe,
-            virtual_editor: is_unsupported_ax_app(target.map(|app| app.name.as_str())),
-            // A reader before Cmd+V may be a clipboard utility. Restoration
-            // itself may request data. Neither counts as an editor receipt.
-            fresh_read: !read_before_key
-                && waited_consumed
-                && restore_outcome == ClipboardRestoreOutcome::Restored,
-        };
-        let outcome = check
-            .verify(
-                text,
-                || target_pid.is_some() && crate::overlay::frontmost_pid() == target_pid,
-                || input_marker(target_pid),
-            )
-            .await;
         match outcome {
             DeliveryStatus::Inserted => {}
             DeliveryStatus::PasteSent => {
@@ -479,20 +506,12 @@ pub(crate) async fn deliver_text_if_current<R: Runtime>(
 
 /// 异步等待目标应用从延迟剪贴板提供者中读取听写文字。
 ///
-/// 一旦检测到 `consumed` 变为 `true`，再宽限 `post_consume_grace` 后提前结束，
-/// 既给多阶段读取的应用（如 Electron）留足窗口，又比死等 900ms 更快归还剪贴板。
+/// 首次读取后立即开始检查插入结果，多次读取所需的宽限期由 verify_and_restore 并行等待。
 #[cfg(target_os = "macos")]
-async fn wait_for_paste_consumption(
-    consumed: &Arc<AtomicBool>,
-    timeout: std::time::Duration,
-    post_consume_grace: std::time::Duration,
-) -> bool {
+async fn wait_for_paste_consumption(consumed: &AtomicBool, timeout: std::time::Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if consumed.load(Ordering::Acquire) {
-            if !post_consume_grace.is_zero() {
-                tokio::time::sleep(post_consume_grace).await;
-            }
             return true;
         }
         let now = tokio::time::Instant::now();
@@ -1049,9 +1068,8 @@ fn write_windows_snapshot(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
     Ok(())
 }
 
-/// Apps with proprietary / non-standard rendering engines (such as WeChat / WXWork)
-/// that do not expose accessibility UI elements (`AXFocusedUIElement` is always
-/// missing value), but do support standard system Cmd+V paste when frontmost.
+/// These editors can omit, rebuild or reset AX fields while handling Cmd+V.
+/// An exact match still wins. Otherwise require a fresh read in the same app.
 ///
 /// `app_mode_loader` is the process name of a Chrome-installed web app (PWA).
 /// The shim is the frontmost process and owns the window, but the blinking
@@ -1079,6 +1097,7 @@ pub fn is_unsupported_ax_app(name: Option<&str>) -> bool {
             | "钉钉"
             | "jackdsh"
             | "cursor"
+            | "antigravity"
             | "code"
             | "visual studio code"
             | "feishu"
@@ -1723,7 +1742,7 @@ mod clipboard_transaction_tests {
             characters: Some(0),
             selection: Some((0, 0)),
         };
-        for app_name in ["Obsidian", "ChatGPT", "Codex"] {
+        for app_name in ["Antigravity", "Obsidian", "ChatGPT", "Codex"] {
             let check = PasteCheck {
                 before: Some(placeholder),
                 probe: InsertionProbe::Unknown,
@@ -1756,6 +1775,34 @@ mod clipboard_transaction_tests {
             };
             assert_eq!(no_caret.classify(None, "测试内容"), Unconfirmed);
         }
+    }
+
+    #[test]
+    fn antigravity_submit_can_reset_the_field_before_the_paste_is_checked() {
+        use super::{DeliveryStatus::*, InputMarker, InsertionProbe, PasteCheck};
+        let draft = InputMarker {
+            window: Some(9),
+            field: 23,
+            selection: Some((128, 0)),
+            characters: Some(128),
+        };
+        let cleared = InputMarker {
+            selection: Some((0, 0)),
+            characters: Some(0),
+            ..draft
+        };
+        let check = PasteCheck {
+            before: Some(draft),
+            probe: InsertionProbe::Insertable,
+            virtual_editor: is_unsupported_ax_app(Some("Antigravity")),
+            fresh_read: true,
+        };
+        assert_eq!(check.classify(Some(cleared), "补充说明"), PasteSent);
+        let no_read = PasteCheck {
+            fresh_read: false,
+            ..check
+        };
+        assert_eq!(no_read.classify(Some(cleared), "补充说明"), Unconfirmed);
     }
 
     #[test]
@@ -1793,6 +1840,119 @@ mod clipboard_transaction_tests {
             ..opaque
         };
         assert_eq!(unknown.classify(None, "文字"), Unconfirmed);
+    }
+
+    #[tokio::test]
+    async fn quick_submit_preserves_an_exact_edit_before_clipboard_restoration() {
+        use super::{
+            ClipboardRestoreOutcome, DeliveryStatus, InputMarker, InsertionProbe, PasteCheck,
+            POST_CONSUME_GRACE_DELAY,
+        };
+        use std::cell::Cell;
+        let draft = InputMarker {
+            window: Some(1),
+            field: 2,
+            selection: Some((7, 0)),
+            characters: Some(7),
+        };
+        let check = PasteCheck {
+            before: Some(draft),
+            probe: InsertionProbe::Insertable,
+            virtual_editor: false, // Also works in editors outside the list.
+            fresh_read: true,
+        };
+        let submitted = Cell::new(false);
+        let samples = Cell::new(0);
+        let start = tokio::time::Instant::now();
+        let (status, restored) = check
+            .verify_and_restore(
+                "补充",
+                || !submitted.get(),
+                || {
+                    samples.set(samples.get() + 1);
+                    let edit = InputMarker {
+                        selection: Some((9, 0)),
+                        characters: Some(9),
+                        ..draft
+                    };
+                    std::future::ready(Some(edit))
+                },
+                async {
+                    assert!(start.elapsed() >= POST_CONSUME_GRACE_DELAY);
+                    submitted.set(true);
+                    ClipboardRestoreOutcome::Restored
+                },
+            )
+            .await;
+        assert!(submitted.get());
+        assert_eq!(samples.get(), 1);
+        assert_eq!(restored, ClipboardRestoreOutcome::Restored);
+        assert_eq!(status, DeliveryStatus::Inserted);
+    }
+
+    #[tokio::test]
+    async fn a_slow_editor_cannot_block_clipboard_restoration() {
+        use super::{
+            ClipboardRestoreOutcome, DeliveryStatus, InputMarker, InsertionProbe, PasteCheck,
+        };
+        let field = InputMarker {
+            window: Some(7),
+            field: 3,
+            selection: None,
+            characters: Some(16),
+        };
+        let check = PasteCheck {
+            before: Some(field),
+            probe: InsertionProbe::Insertable,
+            virtual_editor: false,
+            fresh_read: true,
+        };
+        let restored = tokio::sync::Notify::new();
+        let (status, _) = check
+            .verify_and_restore(
+                "听写",
+                || true,
+                || async {
+                    restored.notified().await;
+                    Some(InputMarker {
+                        characters: Some(18),
+                        ..field
+                    })
+                },
+                async {
+                    restored.notify_one();
+                    ClipboardRestoreOutcome::Restored
+                },
+            )
+            .await;
+        assert_eq!(status, DeliveryStatus::Inserted);
+    }
+
+    #[tokio::test]
+    async fn opaque_editor_needs_an_undisturbed_clipboard_and_focus_for_a_receipt() {
+        use super::{ClipboardRestoreOutcome::*, DeliveryStatus::*, InsertionProbe, PasteCheck};
+        let check = PasteCheck {
+            before: None,
+            probe: InsertionProbe::Unknown,
+            virtual_editor: is_unsupported_ax_app(Some("Antigravity")),
+            fresh_read: true,
+        };
+        for (restore, focused, expected) in [
+            (Restored, true, PasteSent),
+            (ExternalChangePreserved, true, Unconfirmed),
+            (Failed, true, Unconfirmed),
+            (Restored, false, Unconfirmed),
+        ] {
+            let result = check
+                .verify_and_restore(
+                    "听写",
+                    || focused,
+                    || std::future::ready(None),
+                    std::future::ready(restore),
+                )
+                .await;
+            assert_eq!(result, (expected, restore));
+        }
     }
 
     #[tokio::test]
@@ -2143,12 +2303,8 @@ mod clipboard_transaction_tests {
 
         // 无人消费：超时返回 false
         let never_consumed = Arc::new(AtomicBool::new(false));
-        let ok = super::wait_for_paste_consumption(
-            &never_consumed,
-            Duration::from_millis(60),
-            Duration::from_millis(20),
-        )
-        .await;
+        let ok =
+            super::wait_for_paste_consumption(&never_consumed, Duration::from_millis(60)).await;
         assert!(!ok);
 
         // 很快消费：提前返回 true，不等满整个 timeout
@@ -2159,12 +2315,7 @@ mod clipboard_transaction_tests {
             flag.store(true, Ordering::Release);
         });
         let started = Instant::now();
-        let ok = super::wait_for_paste_consumption(
-            &consumed,
-            Duration::from_millis(800),
-            Duration::from_millis(20),
-        )
-        .await;
+        let ok = super::wait_for_paste_consumption(&consumed, Duration::from_millis(800)).await;
         assert!(ok);
         assert!(
             started.elapsed() < Duration::from_millis(400),
@@ -2238,6 +2389,11 @@ mod clipboard_transaction_tests {
         assert_eq!(freeze_delivery_target(None, None), None);
     }
 
+    // AppKit shares its owner table even across uniquely named pasteboards.
+    // Match the serialized main-thread access used by the desktop app.
+    #[cfg(target_os = "macos")]
+    static PASTEBOARD_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_snapshot_round_trips_multiple_items_and_formats() {
@@ -2247,6 +2403,7 @@ mod clipboard_transaction_tests {
         };
         use objc2_app_kit::NSPasteboard;
 
+        let _guard = PASTEBOARD_TEST_LOCK.lock();
         let pasteboard = NSPasteboard::pasteboardWithUniqueName();
         let original = ClipboardSnapshot {
             items: vec![
@@ -2291,6 +2448,7 @@ mod clipboard_transaction_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
+        let _guard = PASTEBOARD_TEST_LOCK.lock();
         let pasteboard = NSPasteboard::pasteboardWithUniqueName();
         let original = ClipboardSnapshot {
             items: vec![vec![ClipboardRepresentation {
@@ -2355,6 +2513,7 @@ mod clipboard_transaction_tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
+        let _guard = PASTEBOARD_TEST_LOCK.lock();
         let pasteboard = NSPasteboard::pasteboardWithUniqueName();
         let old = ClipboardSnapshot {
             items: vec![vec![ClipboardRepresentation {

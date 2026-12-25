@@ -1,6 +1,6 @@
 [package]
 name = "jackvoice"
-version = "10.14.5"
+version = "10.14.6"
 description = "Cross-platform global dictation powered by Volcengine Doubao streaming ASR"
 authors = ["JackVoice contributors"]
 license = "Apache-2.0"
